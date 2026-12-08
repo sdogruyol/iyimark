@@ -1,0 +1,941 @@
+module iyimark/blocks
+
+import iyimark/tree::{Node, NodeType, Walker}
+import iyimark/config::{Options}
+import iyimark/textutil::{TextUtil}
+import iyimark/inlines::{InlineParser}
+import std/regex::{Regex}
+import std/text
+
+# What a block start answered: nothing, a container to keep matching
+# inside, or a leaf that ends the matching.
+enum MatchValue
+  None
+  Container
+  Leaf
+end
+
+# What an open block answered when asked whether the line continues it.
+enum ContinueStatus
+  Continue
+  Stop
+  Return
+end
+
+# The first phase of parsing: lines into the block tree, by the two-phase
+# algorithm the CommonMark spec describes in its appendix. Each line walks
+# down the open blocks, then tries the block starts, then lands as text in
+# the deepest block that takes lines. When the last line is in, the inline
+# parser runs over every paragraph, heading and table cell.
+#
+# Each block kind's rules (whether a line continues it, how it starts,
+# what it can contain, what happens when it closes) are methods here,
+# chosen by the node's type.
+pub class BlockParser
+  CODE_INDENT   = 4
+  MAYBE_SPECIAL = "#`~*+_=<>-|"
+
+  THEMATIC_BREAK        = Regex.new("^(?:(?:\\*[ \\t]*){3,}|(?:_[ \\t]*){3,}|(?:-[ \\t]*){3,})[ \\t]*$")
+  ATX_HEADING_MARKER    = Regex.new("^\#{1,6}(?:[ \\t]+|$)")
+  ATX_EMPTY_CLOSING     = Regex.new("^[ \\t]*\#+[ \\t]*$")
+  ATX_CLOSING           = Regex.new("[ \\t]+\#+[ \\t]*$")
+  SETEXT_HEADING_MARKER = Regex.new("^(?:=+|-+)[ \\t]*$")
+  ADMONITION_START      = Regex.new("^> \\[!((?:NOTE|TIP|IMPORTANT|CAUTION|WARNING)+)\\](\\s*.*)?$")
+  TRAILING_BLANK_LINES  = Regex.new("(\\n *)+$")
+
+  HTML_BLOCK_OPEN = [
+    Regex.new("^<(?:script|pre|style)(?:\\s|>|$)", Regex::Options::IGNORE_CASE),
+    Regex.new("^<!--"),
+    Regex.new("^<[?]"),
+    Regex.new("^<![A-Z]"),
+    Regex.new("^<!\\[CDATA\\["),
+    Regex.new("^<[/]?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[123456]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|section|source|title|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:\\s|[/]?[>]|$)", Regex::Options::IGNORE_CASE),
+    Regex.new("^(?:" + TextUtil::OPEN_TAG + "|" + TextUtil::CLOSE_TAG + ")\\s*$", Regex::Options::IGNORE_CASE),
+  ]
+
+  HTML_BLOCK_CLOSE = [
+    Regex.new("</(?:script|pre|style)>", Regex::Options::IGNORE_CASE),
+    Regex.new("-->"),
+    Regex.new("\\?>"),
+    Regex.new(">"),
+    Regex.new("\\]\\]>"),
+  ]
+
+  # GFM's delimiter row: cells of `-` with an optional `:` at either end.
+  TABLE_HEADING_SEPARATOR = Regex.new("^\\|?[ \\t]*:?-+:?[ \\t]*(?:\\|[ \\t]*:?-+:?[ \\t]*)*\\|?[ \\t]*$")
+  TABLE_BREAKER           = Regex.new("^(?:>|\#{1,6}|`{3}|\\t|\\s{4}|(?:[*+-]\\s)+|[0-9]+\\.)+")
+
+  getter line : String = ""
+  getter offset : Int32 = 0
+  getter column : Int32 = 0
+  getter current_line : Int32 = 0
+  getter blank : Bool = false
+  getter indent : Int32 = 0
+  getter indented : Bool = false
+  getter next_nonspace : Int32 = 0
+
+  @document : Node
+  @tip : Node?
+  @oldtip : Node?
+  @last_matched_container : Node
+  @inline_parser : InlineParser
+  @refmap : Hash(String, Tuple(String, String))
+  @last_line_length : Int32 = 0
+  @next_nonspace_column : Int32 = 0
+  @partially_consumed_tab : Bool = false
+  @all_closed : Bool = true
+
+  def self.parse(source : String, options : Options) : Node
+    BlockParser.new(options).run(source)
+  end
+
+  def initialize(@options : Options)
+    @inline_parser = InlineParser.new(@options)
+    @document = Node.new(NodeType::Document)
+    @tip = @document
+    @oldtip = @document
+    @last_matched_container = @document
+    @refmap = {} of String => Tuple(String, String)
+  end
+
+  def run(source : String) : Node
+    lines = source.lines
+    lines.each { |l| process_line(l) }
+    count = lines.size
+    while t = @tip
+      finalize(t, count)
+    end
+    process_inlines
+    @document
+  end
+
+  # The open block the next line lands in; the document once everything is
+  # closed.
+  private def tip_node : Node
+    @tip || @document
+  end
+
+  private def process_line(raw : String) : Nil
+    container = @document
+    @oldtip = @tip
+    @offset = 0
+    @column = 0
+    @blank = false
+    @partially_consumed_tab = false
+    @current_line += 1
+
+    @line = raw.includes?("\0") ? raw.gsub('\0', "\u{FFFD}") : raw
+
+    # 1. Walk down the open blocks, as far as the line continues them.
+    while (last_child = container.last_child) && last_child.open
+      container = last_child
+      find_next_nonspace
+      status = continue_block(container)
+      if status == ContinueStatus::Stop
+        container = container.parent || @document
+        break
+      elsif status == ContinueStatus::Return
+        @last_line_length = @line.bytesize
+        return
+      end
+    end
+
+    @all_closed = (container == @oldtip)
+    @last_matched_container = container
+
+    matched_leaf = container.type != NodeType::Paragraph && accepts_lines?(container.type)
+
+    # 2. Try the block starts, as long as they open containers.
+    while !matched_leaf
+      find_next_nonspace
+
+      # Most lines start with no block marker at all: skip the starts then.
+      unless @indented
+        first_char = @line[@next_nonspace]?
+        maybe = false
+        if first_char
+          maybe = MAYBE_SPECIAL.index(first_char) != nil || (first_char >= '0' && first_char <= '9') ||
+                  (@options.gfm && has_unescaped_pipe?(@line))
+        end
+        unless maybe
+          advance_next_nonspace
+          break
+        end
+      end
+
+      result = try_block_starts(container)
+      if result == MatchValue::None
+        advance_next_nonspace
+        break
+      end
+      container = tip_node
+      matched_leaf = true if result == MatchValue::Leaf
+    end
+
+    # 3. What is left of the line is text for the deepest block.
+    tip = tip_node
+    if !@all_closed && !@blank && tip.type == NodeType::Paragraph
+      # A lazy paragraph continuation.
+      add_line
+    else
+      close_unmatched_blocks
+      if @blank
+        if last_child = container.last_child
+          last_child.last_line_blank = true
+        end
+      end
+
+      container_type = container.type
+      last_line_blank = @blank &&
+                        !(container_type == NodeType::BlockQuote || container_type == NodeType::Alert ||
+                          (container_type == NodeType::CodeBlock && container.fenced) ||
+                          (container_type == NodeType::Item && container.first_child.nil? &&
+                           container.start_line == @current_line))
+
+      cont : Node? = container
+      while c = cont
+        c.last_line_blank = last_line_blank
+        cont = c.parent
+      end
+
+      if accepts_lines?(container_type)
+        add_line
+        if container_type == NodeType::HTMLBlock && html_block_ends?(container)
+          finalize(container, @current_line)
+        end
+      elsif @offset < @line.bytesize && !@blank
+        add_child(NodeType::Paragraph, @offset)
+        advance_next_nonspace
+        add_line
+      end
+      @last_line_length = @line.bytesize
+    end
+  end
+
+  private def process_inlines : Nil
+    walker = @document.walker
+    @inline_parser.refmap = @refmap
+    while event = walker.step
+      node = event[0]
+      entering = event[1]
+      if !entering
+        t = node.type
+        if t == NodeType::Paragraph || t == NodeType::Heading || t == NodeType::TableCell
+          @inline_parser.parse(node)
+        end
+      end
+    end
+  end
+
+  # Closes *container* at *line_number* and runs its kind's finishing step.
+  def finalize(container : Node, line_number : Int32) : Nil
+    parent = container.parent
+    container.open = false
+    container.end_line = line_number
+    container.end_column = @last_line_length
+    finish_block(container)
+    @tip = parent
+  end
+
+  private def add_line : Nil
+    tip = tip_node
+    if @partially_consumed_tab
+      @offset += 1
+      chars_to_tab = CODE_INDENT - (@column % 4)
+      tip.append_text(" " * chars_to_tab)
+    end
+    tip.append_text(rest_of_line(@offset))
+    tip.append_text("\n")
+  end
+
+  def add_child(type : NodeType, offset : Int32) : Node
+    while !can_contain?(tip_node.type, type)
+      finalize(tip_node, @current_line - 1)
+    end
+    node = Node.new(type)
+    node.start_line = @current_line
+    node.start_column = offset + 1
+    node.text = ""
+    tip_node.append_child(node)
+    @tip = node
+    node
+  end
+
+  def close_unmatched_blocks : Nil
+    unless @all_closed
+      while (oldtip = @oldtip) && oldtip != @last_matched_container
+        parent = oldtip.parent
+        finalize(oldtip, @current_line - 1)
+        @oldtip = parent
+      end
+      @all_closed = true
+    end
+  end
+
+  private def find_next_nonspace : Nil
+    offset = @offset
+    column = @column
+    char : Char? = nil
+    if @line.empty?
+      @blank = true
+    else
+      while true
+        char = @line[offset]?
+        if char == ' '
+          offset += 1
+          column += 1
+        elsif char == '\t'
+          offset += 1
+          column += (4 - (column % 4))
+        else
+          break
+        end
+      end
+      @blank = char.nil? || char == '\n' || char == '\r'
+    end
+    @next_nonspace = offset
+    @next_nonspace_column = column
+    @indent = @next_nonspace_column - @column
+    @indented = @indent >= CODE_INDENT
+  end
+
+  def advance_offset(count : Int32, columns : Bool) : Nil
+    remaining = count
+    while remaining > 0 && (char = @line[@offset]?)
+      if char == '\t'
+        chars_to_tab = CODE_INDENT - (@column % 4)
+        if columns
+          @partially_consumed_tab = chars_to_tab > remaining
+          chars_to_advance = chars_to_tab > remaining ? remaining : chars_to_tab
+          @column += chars_to_advance
+          @offset += @partially_consumed_tab ? 0 : 1
+          remaining -= chars_to_advance
+        else
+          @partially_consumed_tab = false
+          @column += chars_to_tab
+          @offset += 1
+          remaining -= 1
+        end
+      else
+        @partially_consumed_tab = false
+        @column += 1
+        @offset += 1
+        remaining -= 1
+      end
+    end
+  end
+
+  # Moves the offset and the column to the first non-space character.
+  def advance_next_nonspace : Nil
+    @offset = @next_nonspace
+    @column = @next_nonspace_column
+    @partially_consumed_tab = false
+  end
+
+  private def rest_of_line(from : Int32) : String
+    n = @line.bytesize
+    from >= n ? "" : @line[from, n - from]
+  end
+
+  private def html_block_ends?(container : Node) : Bool
+    t = container.html_block_type
+    t >= 0 && t <= 4 && HTML_BLOCK_CLOSE[t].match(rest_of_line(@offset)) != nil
+  end
+
+  # -- Dispatch by block kind -------------------------------------------------
+
+  private def try_block_starts(container : Node) : MatchValue
+    r = match_block_quote(container)
+    return r unless r == MatchValue::None
+    r = match_heading(container)
+    return r unless r == MatchValue::None
+    r = match_code_block(container)
+    return r unless r == MatchValue::None
+    r = match_html_block(container)
+    return r unless r == MatchValue::None
+    r = match_thematic_break(container)
+    return r unless r == MatchValue::None
+    r = match_list(container)
+    return r unless r == MatchValue::None
+    match_table(container)
+  end
+
+  private def continue_block(container : Node) : ContinueStatus
+    case container.type
+    when NodeType::BlockQuote, NodeType::Alert
+      continue_block_quote
+    when NodeType::Heading, NodeType::ThematicBreak
+      ContinueStatus::Stop
+    when NodeType::CodeBlock
+      continue_code_block(container)
+    when NodeType::HTMLBlock
+      t = container.html_block_type
+      (@blank && (t == 5 || t == 6)) ? ContinueStatus::Stop : ContinueStatus::Continue
+    when NodeType::Item
+      continue_item(container)
+    when NodeType::Paragraph
+      @blank ? ContinueStatus::Stop : ContinueStatus::Continue
+    when NodeType::Table
+      table_continues? ? ContinueStatus::Continue : ContinueStatus::Stop
+    else
+      ContinueStatus::Continue
+    end
+  end
+
+  private def finish_block(container : Node) : Nil
+    case container.type
+    when NodeType::Paragraph
+      finish_paragraph(container)
+    when NodeType::CodeBlock
+      finish_code_block(container)
+    when NodeType::HTMLBlock
+      finish_html_block(container)
+    when NodeType::List
+      finish_list(container)
+    when NodeType::Table
+      finish_table(container)
+    else
+      nil
+    end
+  end
+
+  private def can_contain?(parent : NodeType, child : NodeType) : Bool
+    case parent
+    when NodeType::Document, NodeType::BlockQuote, NodeType::Alert, NodeType::Item
+      child != NodeType::Item
+    when NodeType::List
+      child == NodeType::Item
+    when NodeType::Table
+      !child.container?
+    else
+      false
+    end
+  end
+
+  private def accepts_lines?(type : NodeType) : Bool
+    type == NodeType::Paragraph || type == NodeType::CodeBlock ||
+      type == NodeType::HTMLBlock || type == NodeType::Table
+  end
+
+  # -- Paragraphs -------------------------------------------------------------
+
+  # Link reference definitions come off the front of a paragraph; one left
+  # with nothing else in it goes.
+  private def finish_paragraph(container : Node) : Nil
+    has_reference_defs = strip_reference_defs(container)
+    if has_reference_defs && TextUtil.all_ascii_whitespace?(container.text)
+      container.unlink
+    end
+  end
+
+  private def strip_reference_defs(container : Node) : Bool
+    found = false
+    while container.text.starts_with?('[')
+      pos = @inline_parser.reference(container.text, @refmap)
+      break unless pos > 0
+      t = container.text
+      container.text = t[pos, t.bytesize - pos]
+      found = true
+    end
+    found
+  end
+
+  # -- Block quotes and GFM alerts --------------------------------------------
+
+  private def block_quote_marker? : Bool
+    !@indented && @line[@next_nonspace]? == '>'
+  end
+
+  private def seek_block_quote : Nil
+    advance_next_nonspace
+    advance_offset(1, false)
+    if TextUtil.space_or_tab?(@line[@offset]?)
+      advance_offset(1, true)
+    end
+  end
+
+  private def match_block_quote(container : Node) : MatchValue
+    return MatchValue::None unless block_quote_marker?
+    seek_block_quote
+    close_unmatched_blocks
+    if @options.gfm && (m = ADMONITION_START.match(@line))
+      node = add_child(NodeType::Alert, @next_nonspace)
+      kind = m[1]
+      rest = m[2]?
+      node.alert = kind
+      node.alert_title = (rest && !rest.strip.empty?) ? rest.strip : kind
+      advance_offset(@line.bytesize, false)
+    else
+      add_child(NodeType::BlockQuote, @next_nonspace)
+    end
+    MatchValue::Container
+  end
+
+  private def continue_block_quote : ContinueStatus
+    if block_quote_marker?
+      seek_block_quote
+      ContinueStatus::Continue
+    else
+      ContinueStatus::Stop
+    end
+  end
+
+  # -- Headings ---------------------------------------------------------------
+
+  private def match_heading(container : Node) : MatchValue
+    return MatchValue::None if @indented
+    rest = rest_of_line(@next_nonspace)
+
+    if m = ATX_HEADING_MARKER.match(rest)
+      marker = m[0]
+      advance_next_nonspace
+      advance_offset(marker.bytesize, false)
+      close_unmatched_blocks
+      heading = add_child(NodeType::Heading, @next_nonspace)
+      heading.level = marker.strip.bytesize
+      text = rest_of_line(@offset)
+      text = text.sub(ATX_EMPTY_CLOSING, "")
+      text = text.sub(ATX_CLOSING, "")
+      heading.text = text
+      advance_offset(@line.bytesize - @offset, false)
+      return MatchValue::Leaf
+    end
+
+    if container.type == NodeType::Paragraph
+      if m = SETEXT_HEADING_MARKER.match(rest)
+        parent = container.parent
+        if parent && parent.type != NodeType::BlockQuote
+          close_unmatched_blocks
+          strip_reference_defs(container)
+          return MatchValue::None if container.text.empty?
+
+          heading = Node.new(NodeType::Heading)
+          heading.start_line = container.start_line
+          heading.start_column = container.start_column
+          heading.level = m[0][0] == '=' ? 1 : 2
+          heading.text = container.text
+          container.insert_after(heading)
+          container.unlink
+          @tip = heading
+          advance_offset(@line.bytesize - @offset, false)
+          return MatchValue::Leaf
+        end
+      end
+    end
+    MatchValue::None
+  end
+
+  # -- Thematic breaks --------------------------------------------------------
+
+  private def match_thematic_break(container : Node) : MatchValue
+    if !@indented && THEMATIC_BREAK.match(rest_of_line(@next_nonspace))
+      close_unmatched_blocks
+      add_child(NodeType::ThematicBreak, @next_nonspace)
+      advance_offset(@line.bytesize - @offset, false)
+      MatchValue::Leaf
+    else
+      MatchValue::None
+    end
+  end
+
+  # -- Code blocks ------------------------------------------------------------
+
+  # The length of an opening fence at the first non-space, or 0. A backtick
+  # fence's info string may not contain a backtick. This is a scan because
+  # the pattern for it needs a lookahead, which std/regex does not have.
+  private def opening_fence_length : Int32
+    c = @line[@next_nonspace]?
+    return 0 unless c == '`' || c == '~'
+    i = @next_nonspace
+    n = @line.bytesize
+    while i < n && @line[i] == c
+      i += 1
+    end
+    count = i - @next_nonspace
+    return 0 if count < 3
+    if c == '`'
+      while i < n
+        return 0 if @line[i] == '`'
+        i += 1
+      end
+    end
+    count
+  end
+
+  # The length of a closing fence of *fence_char* at the first non-space,
+  # followed by nothing but spaces and tabs, or 0.
+  private def closing_fence_length(fence_char : Char) : Int32
+    i = @next_nonspace
+    n = @line.bytesize
+    while i < n && @line[i] == fence_char
+      i += 1
+    end
+    count = i - @next_nonspace
+    return 0 if count < 3
+    while i < n
+      c = @line[i]
+      return 0 unless c == ' ' || c == '\t'
+      i += 1
+    end
+    count
+  end
+
+  private def match_code_block(container : Node) : MatchValue
+    if !@indented
+      fence_length = opening_fence_length
+      if fence_length > 0
+        close_unmatched_blocks
+        node = add_child(NodeType::CodeBlock, @next_nonspace)
+        node.fenced = true
+        node.fence_length = fence_length
+        node.fence_char = @line[@next_nonspace, 1]
+        node.fence_offset = @indent
+        advance_next_nonspace
+        advance_offset(fence_length, false)
+        return MatchValue::Leaf
+      end
+    elsif !@blank && tip_node.type != NodeType::Paragraph
+      advance_offset(CODE_INDENT, true)
+      close_unmatched_blocks
+      add_child(NodeType::CodeBlock, @offset)
+      return MatchValue::Leaf
+    end
+    MatchValue::None
+  end
+
+  private def continue_code_block(container : Node) : ContinueStatus
+    if container.fenced
+      fence_char = container.fence_char[0]
+      if @indent <= 3 && @line[@next_nonspace]? == fence_char &&
+         closing_fence_length(fence_char) >= container.fence_length
+        finalize(container, @current_line)
+        return ContinueStatus::Return
+      end
+      i = container.fence_offset
+      while i > 0 && TextUtil.space_or_tab?(@line[@offset]?)
+        advance_offset(1, true)
+        i -= 1
+      end
+    else
+      if @indent >= CODE_INDENT
+        advance_offset(CODE_INDENT, true)
+      elsif @blank
+        advance_next_nonspace
+      else
+        return ContinueStatus::Stop
+      end
+    end
+    ContinueStatus::Continue
+  end
+
+  private def finish_code_block(container : Node) : Nil
+    if container.fenced
+      parts = container.text.partition('\n')
+      container.fence_language = TextUtil.decode_entities_string(parts[0].strip)
+      container.text = parts[2]
+    else
+      container.text = container.text.sub(TRAILING_BLANK_LINES, "\n")
+    end
+  end
+
+  # -- HTML blocks ------------------------------------------------------------
+
+  private def match_html_block(container : Node) : MatchValue
+    return MatchValue::None if @indented || @line[@next_nonspace]? != '<'
+    text = rest_of_line(@next_nonspace)
+    last = HTML_BLOCK_OPEN.size - 1
+    i = 0
+    while i <= last
+      if HTML_BLOCK_OPEN[i].match(text) && (i < last || container.type != NodeType::Paragraph)
+        close_unmatched_blocks
+        node = add_child(NodeType::HTMLBlock, @offset)
+        node.html_block_type = i
+        return MatchValue::Leaf
+      end
+      i += 1
+    end
+    MatchValue::None
+  end
+
+  private def finish_html_block(container : Node) : Nil
+    text = container.text.sub(TRAILING_BLANK_LINES, "")
+    text = TextUtil.escape_disallowed_html(text) if @options.tagfilter
+    container.text = text
+  end
+
+  # -- Lists ------------------------------------------------------------------
+
+  private def match_list(container : Node) : MatchValue
+    return MatchValue::None if @indented && container.type != NodeType::List
+    data = parse_list_marker(container)
+    return MatchValue::None unless data
+
+    close_unmatched_blocks
+    tip = tip_node
+    if tip.type != NodeType::List || !list_match?(container, data)
+      list_node = add_child(NodeType::List, @next_nonspace)
+      list_node.copy_list_data(data)
+    end
+    item_node = add_child(NodeType::Item, @next_nonspace)
+    item_node.copy_list_data(data)
+    MatchValue::Container
+  end
+
+  private def list_match?(list : Node, item : Node) : Bool
+    list.list_type == item.list_type && list.delimiter == item.delimiter &&
+      list.bullet_char == item.bullet_char
+  end
+
+  # The list marker at the first non-space, read into a scratch node's list
+  # fields, with the line advanced past it; nil when there is none.
+  private def parse_list_marker(container : Node) : Node?
+    return nil if @indent >= 4
+
+    data = Node.new(NodeType::List)
+    data.marker_offset = @indent
+    data.tight = true
+    data.start = 1
+
+    line = rest_of_line(@next_nonspace)
+    first = line[0]?
+    return nil unless first
+    first_match_size = 0
+    padding_checkbox = 0
+
+    if first == '*' || first == '+' || first == '-'
+      after = line.bytesize > 1 ? line[1, line.bytesize - 1].strip : ""
+      if @options.gfm && after.starts_with?("[ ]")
+        data.list_type = "checkbox"
+        data.checked = false
+        padding_checkbox = line.index(']') || 0
+      elsif @options.gfm && (after.starts_with?("[x]") || after.starts_with?("[X]"))
+        data.list_type = "checkbox"
+        data.checked = true
+        padding_checkbox = line.index(']') || 0
+      else
+        data.list_type = "bullet"
+      end
+      data.bullet_char = line[0, 1]
+      first_match_size = 1
+    else
+      pos = 0
+      while (c = line[pos]?) && c >= '0' && c <= '9'
+        pos += 1
+      end
+      return nil unless pos >= 1 && pos <= 9
+      number = line[0, pos].to_i? || -1
+      delim = line[pos]?
+      if (delim == '.' || delim == ')') &&
+         (container.type != NodeType::Paragraph || number == 1)
+        data.list_type = "ordered"
+        data.start = number
+        data.delimiter = line[pos, 1]
+        first_match_size = pos + 1
+      else
+        return nil
+      end
+    end
+
+    next_char = @line[@next_nonspace + first_match_size]?
+    unless next_char.nil? || TextUtil.space_or_tab?(next_char)
+      return nil
+    end
+
+    if container.type == NodeType::Paragraph &&
+       TextUtil.all_ascii_whitespace?(rest_of_line(@next_nonspace + first_match_size))
+      return nil
+    end
+
+    advance_next_nonspace
+    advance_offset(first_match_size, true)
+
+    # A task list item's checkbox is part of its marker.
+    if @options.gfm && padding_checkbox > 0
+      advance_offset(padding_checkbox, true)
+    end
+
+    spaces_start_column = @column
+    spaces_start_offset = @offset
+
+    while true
+      advance_offset(1, true)
+      nc = @line[@offset]?
+      break unless @column - spaces_start_column < 5 && TextUtil.space_or_tab?(nc)
+    end
+
+    blank_item = @line[@offset]?.nil?
+    spaces_after_marker = @column - spaces_start_column
+    if spaces_after_marker >= 5 || spaces_after_marker < 1 || blank_item
+      data.padding = first_match_size + 1
+      @column = spaces_start_column
+      @offset = spaces_start_offset
+      advance_offset(1, true) if TextUtil.space_or_tab?(@line[@offset]?)
+    else
+      data.padding = first_match_size + spaces_after_marker
+    end
+    data
+  end
+
+  private def continue_item(container : Node) : ContinueStatus
+    indent_offset = container.marker_offset + container.padding
+    if @blank
+      if container.first_child
+        advance_next_nonspace
+      else
+        return ContinueStatus::Stop
+      end
+    elsif @indent >= indent_offset
+      advance_offset(indent_offset, true)
+    else
+      return ContinueStatus::Stop
+    end
+    ContinueStatus::Continue
+  end
+
+  # A list is loose when a blank line separates two of its items, or two
+  # blocks inside one item.
+  private def finish_list(container : Node) : Nil
+    item = container.first_child
+    while it = item
+      if ends_with_blank_line?(it) && it.next_sibling
+        container.tight = false
+        break
+      end
+      subitem = it.first_child
+      while sub = subitem
+        if ends_with_blank_line?(sub) && (it.next_sibling || sub.next_sibling)
+          container.tight = false
+          break
+        end
+        subitem = sub.next_sibling
+      end
+      item = it.next_sibling
+    end
+  end
+
+  private def ends_with_blank_line?(block : Node) : Bool
+    current : Node? = block
+    while c = current
+      return true if c.last_line_blank
+      break if c.last_line_checked || !(c.type == NodeType::List || c.type == NodeType::Item)
+      c.last_line_checked = true
+      current = c.last_child
+    end
+    false
+  end
+
+  # -- GFM tables -------------------------------------------------------------
+
+  # Whether *text* has a `|` that no backslash escapes. This is a scan
+  # because the pattern for it needs a lookbehind.
+  private def has_unescaped_pipe?(text : String) : Bool
+    i = 0
+    n = text.bytesize
+    while i < n
+      c = text[i]
+      return true if c == '|' && (i == 0 || text[i - 1] != '\\')
+      i += 1
+    end
+    false
+  end
+
+  # *text* cut at every unescaped `|`.
+  private def split_cells(text : String) : Array(String)
+    cells = [] of String
+    start = 0
+    i = 0
+    n = text.bytesize
+    while i < n
+      if text[i] == '|' && (i == 0 || text[i - 1] != '\\')
+        cells << text[start, i - start]
+        start = i + 1
+      end
+      i += 1
+    end
+    cells << text[start, n - start]
+    cells
+  end
+
+  private def strip_pipe(text : String) : String
+    if text.ends_with?("\\|")
+      text.lstrip('|')
+    else
+      text.strip('|')
+    end
+  end
+
+  private def match_table(container : Node) : MatchValue
+    if @options.gfm && !@indented &&
+       (@line[0]? == '|' || has_unescaped_pipe?(@line)) && @line.bytesize > 2
+      close_unmatched_blocks
+      add_child(NodeType::Table, 0)
+      MatchValue::Leaf
+    else
+      MatchValue::None
+    end
+  end
+
+  private def table_continues? : Bool
+    (!@indented && (@line[0]? == '|' || TABLE_HEADING_SEPARATOR.match(@line) != nil ||
+      has_unescaped_pipe?(@line))) ||
+      !(@line.strip.empty? || TABLE_BREAKER.match(@line) != nil)
+  end
+
+  # A table that has no delimiter row under its header, or whose header and
+  # delimiter row differ in size, was a paragraph all along.
+  private def finish_table(container : Node) : Nil
+    lines = container.text.strip.split("\n")
+    if lines.size < 2 || TABLE_HEADING_SEPARATOR.match(lines[1]).nil?
+      container.type = NodeType::Paragraph
+      return
+    end
+    header_size = split_cells(strip_pipe(lines[0].strip)).size
+    separator_size = split_cells(strip_pipe(lines[1].strip)).size
+    if header_size != separator_size
+      container.type = NodeType::Paragraph
+      return
+    end
+
+    max_row_size = header_size
+    has_body = lines.size > 2
+    container.has_body = has_body
+
+    alignments = split_cells(strip_pipe(lines[1].strip)).map do |cell|
+      c = cell.strip
+      if c.starts_with?(":") && c.ends_with?(":")
+        "center"
+      elsif c.starts_with?(":")
+        "left"
+      elsif c.ends_with?(":")
+        "right"
+      else
+        ""
+      end
+    end
+
+    i = 0
+    while i < lines.size
+      if i != 1
+        row = Node.new(NodeType::TableRow)
+        row.heading = i == 0
+        row.has_body = has_body
+        container.append_child(row)
+        cells = split_cells(strip_pipe(lines[i].strip))
+        cells = cells.first(max_row_size)
+        while cells.size < max_row_size
+          cells << ""
+        end
+        j = 0
+        while j < cells.size
+          cell = Node.new(NodeType::TableCell)
+          cell.text = cells[j].strip.gsub("\\|", "|")
+          cell.align = alignments[j]
+          cell.heading = i == 0
+          row.append_child(cell)
+          j += 1
+        end
+      end
+      i += 1
+    end
+  end
+end
