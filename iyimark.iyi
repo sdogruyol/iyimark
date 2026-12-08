@@ -1,0 +1,41 @@
+# iyimark renders CommonMark and GitHub Flavored Markdown as HTML.
+#
+# It follows the CommonMark 0.29 spec and, with `gfm` on, the GFM spec:
+# tables, strikethrough, task list items and extended autolinks, plus GitHub's
+# alerts (`> [!NOTE]`) and `:shortcode:` emoji. Parsing runs in two phases,
+# as the CommonMark spec's appendix describes: the block structure first,
+# then the inline content of each paragraph, heading and table cell.
+#
+#     import iyimark::{Iyimark}
+#     import iyimark/config::{Options}
+#
+#     puts Iyimark.to_html("# Hello *world*")
+#     puts Iyimark.to_html("| a |\n|---|\n| b |", Options.new(gfm: true))
+#
+# `Iyimark.parse` returns the document tree (`iyimark/tree`) for callers that
+# want to inspect or rewrite it before rendering it with `HTMLRenderer`.
+#
+# Raw HTML in the input passes through unless `safe` is set. Input from
+# untrusted sources should be rendered with `safe: true`, or with
+# `tagfilter: true` where GitHub's behaviour is wanted.
+module iyimark
+
+import iyimark/tree::{Node}
+import iyimark/config::{Options}
+import iyimark/blocks::{BlockParser}
+import iyimark/html::{HTMLRenderer}
+
+pub struct Iyimark
+  VERSION = "0.1.0"
+
+  # *source* parsed into a document tree.
+  def self.parse(source : String, options : Options = Options.new) : Node
+    BlockParser.parse(source, options)
+  end
+
+  # *source* rendered as HTML.
+  def self.to_html(source : String, options : Options = Options.new) : String
+    return "" if source.empty?
+    HTMLRenderer.new(options).render(parse(source, options))
+  end
+end

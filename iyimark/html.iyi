@@ -1,0 +1,380 @@
+module iyimark/html
+
+import iyimark/tree::{Node, NodeType, Walker}
+import iyimark/config::{Options}
+import iyimark/textutil::{TextUtil}
+import std/regex::{Regex}
+import std/uri::{URI}
+import std/text
+
+# Renders a document tree as HTML, in the form the CommonMark and GFM spec
+# examples are written: one block element per line, attributes in a fixed
+# order, and `<br />`, `<hr />` and `<img ... />` self-closed.
+pub class HTMLRenderer
+  UNSAFE_PROTOCOL      = Regex.new("^(?:javascript|vbscript|file|data):", Regex::Options::IGNORE_CASE)
+  UNSAFE_DATA_PROTOCOL = Regex.new("^data:image/(?:png|gif|jpeg|webp)", Regex::Options::IGNORE_CASE)
+
+  @out : String::Builder
+  @last_output : String = "\n"
+  @disable_tag : Int32 = 0
+  @strong_stack : Int32 = 0
+
+  def initialize(@options : Options)
+    @out = String::Builder.new
+  end
+
+  def render(document : Node) : String
+    walker = document.walker
+    while event = walker.step
+      node = event[0]
+      entering = event[1]
+      case node.type
+      when NodeType::Heading       then heading(node, entering)
+      when NodeType::List          then list(node, entering)
+      when NodeType::Item          then item(node, entering)
+      when NodeType::BlockQuote    then block_quote(node, entering)
+      when NodeType::Alert         then alert(node, entering)
+      when NodeType::ThematicBreak then thematic_break(node)
+      when NodeType::CodeBlock     then code_block(node)
+      when NodeType::Code          then code(node)
+      when NodeType::HTMLBlock     then html_block(node)
+      when NodeType::HTMLInline    then html_inline(node)
+      when NodeType::Paragraph     then paragraph(node, entering)
+      when NodeType::Emphasis      then emphasis(node, entering)
+      when NodeType::SoftBreak     then literal("\n")
+      when NodeType::LineBreak     then line_break
+      when NodeType::Strong        then strong(entering)
+      when NodeType::Strikethrough then tag("del", nil, false, !entering)
+      when NodeType::Link          then link(node, entering)
+      when NodeType::Image         then image(node, entering)
+      when NodeType::Table         then table(node, entering)
+      when NodeType::TableRow      then table_row(node, entering)
+      when NodeType::TableCell     then table_cell(node, entering)
+      else                              output(node.text)
+      end
+    end
+    html = @out.to_s
+    # The document node itself lands in the last arm, as an empty text: that
+    # empties `@last_output`, so the first block writes a newline before it,
+    # and that newline is the one dropped here.
+    html.sub("\n", "")
+  end
+
+  # -- Output -----------------------------------------------------------------
+
+  private def output(text : String) : Nil
+    literal(TextUtil.escape_html(text))
+  end
+
+  private def literal(text : String) : Nil
+    @out << text
+    @last_output = text
+  end
+
+  private def newline : Nil
+    literal("\n") if @last_output != "\n"
+  end
+
+  private def tag(name : String, attrs : Hash(String, String)?, self_closing : Bool, end_tag : Bool) : Nil
+    return if @disable_tag > 0
+    @out << "<"
+    @out << "/" if end_tag
+    @out << name
+    if a = attrs
+      a.each do |key, value|
+        @out << " " << key << "=\"" << value << "\""
+      end
+    end
+    @out << " /" if self_closing
+    @out << ">"
+    @last_output = ">"
+  end
+
+  private def open_tag(name : String, attrs : Hash(String, String)?) : Nil
+    tag(name, attrs, false, false)
+  end
+
+  private def close_tag(name : String) : Nil
+    tag(name, nil, false, true)
+  end
+
+  private def attrs(node : Node) : Hash(String, String)?
+    if @options.source_pos
+      h = {} of String => String
+      h["data-source-pos"] = "#{node.start_line}:#{node.start_column}-#{node.end_line}:#{node.end_column}"
+      h
+    else
+      nil
+    end
+  end
+
+  # -- Blocks -----------------------------------------------------------------
+
+  private def heading(node : Node, entering : Bool) : Nil
+    name = "h" + node.level.to_s
+    if entering
+      newline
+      open_tag(name, attrs(node))
+      toc(node) if @options.toc
+    else
+      close_tag(name)
+      newline
+    end
+  end
+
+  private def toc(node : Node) : Nil
+    first = node.first_child
+    return unless first
+    title = URI.encode_path(first.text)
+    @out << "<a id=\"anchor-" << title << "\" class=\"anchor\" href=\"#anchor-" << title << "\"></a>"
+    @last_output = ">"
+  end
+
+  private def thematic_break(node : Node) : Nil
+    newline
+    tag("hr", attrs(node), true, false)
+    newline
+  end
+
+  private def block_quote(node : Node, entering : Bool) : Nil
+    newline
+    if entering
+      open_tag("blockquote", attrs(node))
+    else
+      close_tag("blockquote")
+    end
+    newline
+  end
+
+  private def alert(node : Node, entering : Bool) : Nil
+    newline
+    if entering
+      a = {} of String => String
+      a["class"] = "alert alert-" + node.alert.downcase
+      open_tag("div", a)
+      t = {} of String => String
+      t["class"] = "alert-title"
+      open_tag("p", t)
+      output(node.alert_title)
+      close_tag("p")
+    else
+      close_tag("div")
+    end
+    newline
+  end
+
+  private def code_block(node : Node) : Nil
+    lang = node.fence_language.split.first?
+    code_attrs = attrs(node)
+    if l = lang
+      if !l.strip.empty?
+        code_attrs = code_attrs || {} of String => String
+        code_attrs["class"] = "language-" + TextUtil.escape_html(l.strip)
+      end
+    end
+    pre_attrs : Hash(String, String)? = nil
+    if @options.prettyprint
+      p = {} of String => String
+      p["class"] = "prettyprint"
+      pre_attrs = p
+    end
+    newline
+    open_tag("pre", pre_attrs)
+    open_tag("code", code_attrs)
+    output(node.text)
+    close_tag("code")
+    close_tag("pre")
+    newline
+  end
+
+  private def html_block(node : Node) : Nil
+    newline
+    literal(@options.safe ? "<!-- raw HTML omitted -->" : node.text)
+    newline
+  end
+
+  private def paragraph(node : Node, entering : Bool) : Nil
+    if parent = node.parent
+      if grand_parent = parent.parent
+        return if grand_parent.type == NodeType::List && grand_parent.tight
+      end
+    end
+    if entering
+      newline
+      open_tag("p", attrs(node))
+    else
+      close_tag("p")
+      newline
+    end
+  end
+
+  private def list(node : Node, entering : Bool) : Nil
+    name = node.list_type == "ordered" ? "ol" : "ul"
+    newline
+    if entering
+      a = attrs(node)
+      if node.list_type == "ordered" && node.start != 1
+        a = a || {} of String => String
+        a["start"] = node.start.to_s
+      end
+      open_tag(name, a)
+    else
+      close_tag(name)
+    end
+    newline
+  end
+
+  private def item(node : Node, entering : Bool) : Nil
+    if entering
+      open_tag("li", attrs(node))
+      if node.list_type == "checkbox"
+        a = {} of String => String
+        a["checked"] = "" if node.checked
+        a["disabled"] = ""
+        a["type"] = "checkbox"
+        open_tag("input", a)
+        literal(" ")
+      end
+    else
+      close_tag("li")
+      newline
+    end
+  end
+
+  # -- Tables -----------------------------------------------------------------
+
+  private def table(node : Node, entering : Bool) : Nil
+    newline
+    if entering
+      open_tag("table", attrs(node))
+    else
+      if node.has_body
+        close_tag("tbody")
+        newline
+      end
+      close_tag("table")
+    end
+    newline
+  end
+
+  private def table_row(node : Node, entering : Bool) : Nil
+    newline
+    if entering
+      if node.heading
+        open_tag("thead", nil)
+        newline
+      end
+      open_tag("tr", attrs(node))
+    else
+      close_tag("tr")
+      newline
+      if node.heading
+        close_tag("thead")
+        newline
+        if node.has_body
+          open_tag("tbody", nil)
+          newline
+        end
+      end
+    end
+  end
+
+  private def table_cell(node : Node, entering : Bool) : Nil
+    name = node.heading ? "th" : "td"
+    a = {} of String => String
+    a["align"] = node.align unless node.align.empty?
+    if entering
+      newline
+      open_tag(name, a)
+    else
+      close_tag(name)
+      newline
+    end
+  end
+
+  # -- Inlines ----------------------------------------------------------------
+
+  private def code(node : Node) : Nil
+    open_tag("code", nil)
+    output(node.text)
+    close_tag("code")
+  end
+
+  private def html_inline(node : Node) : Nil
+    literal(@options.safe ? "<!-- raw HTML omitted -->" : node.text)
+  end
+
+  private def line_break : Nil
+    tag("br", nil, true, false)
+    newline
+  end
+
+  private def emphasis(node : Node, entering : Bool) : Nil
+    if entering
+      node.strong_stack = @strong_stack
+      @strong_stack = 0
+    end
+    tag("em", nil, false, !entering)
+    @strong_stack = node.strong_stack unless entering
+  end
+
+  # Under GFM, `<strong>` inside `<strong>` is written once.
+  private def strong(entering : Bool) : Nil
+    @strong_stack -= 1 if @options.gfm && !entering
+    tag("strong", nil, false, !entering) if @strong_stack == 0
+    @strong_stack += 1 if @options.gfm && entering
+  end
+
+  private def resolve(destination : String) : String
+    if base = @options.base_url
+      TextUtil.resolve_uri(destination, base)
+    else
+      destination
+    end
+  end
+
+  private def potentially_unsafe?(url : String) : Bool
+    UNSAFE_PROTOCOL.match(url) != nil && UNSAFE_DATA_PROTOCOL.match(url).nil?
+  end
+
+  private def link(node : Node, entering : Bool) : Nil
+    if entering
+      a = attrs(node)
+      destination = node.destination
+      unless @options.safe && potentially_unsafe?(destination)
+        a = a || {} of String => String
+        a["href"] = TextUtil.escape_html(resolve(destination))
+      end
+      unless node.title.empty?
+        a = a || {} of String => String
+        a["title"] = TextUtil.escape_html(node.title)
+      end
+      open_tag("a", a)
+    else
+      close_tag("a")
+    end
+  end
+
+  # An image's children are its alt text, written as plain text.
+  private def image(node : Node, entering : Bool) : Nil
+    if entering
+      if @disable_tag == 0
+        destination = node.destination
+        if @options.safe && potentially_unsafe?(destination)
+          literal("<img src=\"\" alt=\"")
+        else
+          literal("<img src=\"" + TextUtil.escape_html(resolve(destination)) + "\" alt=\"")
+        end
+      end
+      @disable_tag += 1
+    else
+      @disable_tag -= 1
+      if @disable_tag == 0
+        unless node.title.empty?
+          literal("\" title=\"" + TextUtil.escape_html(node.title))
+        end
+        literal("\" />")
+      end
+    end
+  end
+end
