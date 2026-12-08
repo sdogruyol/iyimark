@@ -1,0 +1,1002 @@
+module iyimark/inlines
+
+import iyimark/tree::{Node, NodeType}
+import iyimark/config::{Options}
+import iyimark/textutil::{TextUtil}
+import iyimark/emoji_table::{EmojiTable}
+import std/regex::{Regex}
+import std/text
+
+# An open `[` or `![` waiting for its `]`.
+class Bracket
+  property node : Node
+  property previous : Bracket?
+  property previous_delimiter : Delimiter?
+  property index : Int32
+  property image : Bool
+  property active : Bool = true
+  property bracket_after : Bool = false
+
+  def initialize(@node : Node, @previous : Bracket?, @previous_delimiter : Delimiter?,
+                 @index : Int32, @image : Bool)
+  end
+end
+
+# A run of `*`, `_`, `~` or a quote on the delimiter stack.
+class Delimiter
+  property char : Char
+  property num_delims : Int32
+  property orig_delims : Int32
+  property node : Node
+  property previous : Delimiter?
+  property next_delim : Delimiter?
+  property can_open : Bool
+  property can_close : Bool
+
+  def initialize(@char : Char, @num_delims : Int32, @orig_delims : Int32, @node : Node,
+                 @previous : Delimiter?, @next_delim : Delimiter?,
+                 @can_open : Bool, @can_close : Bool)
+  end
+end
+
+# Parses the inline content of paragraphs, headings and table cells, and
+# the link reference definitions at the start of a paragraph.
+#
+# Every pattern here is matched where the parser stands (`Regex#match_at`),
+# so none of them carries a `^`, and none slices the text to match it.
+pub class InlineParser
+  TICKS = Regex.new("`+")
+  DASH  = Regex.new("--+")
+
+  LINK_TITLE = Regex.new("(?:\"(?:" + TextUtil::ESCAPED_CHAR + "|[^\"\\x00])*\"" +
+                         "|'(?:" + TextUtil::ESCAPED_CHAR + "|[^'\\x00])*'" +
+                         "|\\((?:" + TextUtil::ESCAPED_CHAR + "|[^()\\x00])*\\))")
+  LINK_LABEL              = Regex.new("\\[(?:[^\\\\\\[\\]]|" + TextUtil::ESCAPED_CHAR + "|\\\\){0,}\\]")
+  LINK_DESTINATION_BRACES = Regex.new("[<](?:[^<>\\t\\n\\\\\\x00]|" + TextUtil::ESCAPED_CHAR + ")*[>]")
+  NUMERIC_HTML_ENTITY     = Regex.new("&#(?:[Xx][0-9a-fA-F]{1,6}|[0-9]{1,7});")
+  HTML_ENTITY             = Regex.new("^&[a-zA-Z0-9]+;$")
+
+  EMAIL_AUTO_LINK = Regex.new("<([a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>")
+  AUTO_LINK       = Regex.new("<[A-Za-z][A-Za-z0-9.+-]{1,31}:[^<>\\x00-\\x20]*>", Regex::Options::IGNORE_CASE)
+
+  # GFM's extended autolinks. A domain may hold emoji, which are in the
+  # `\p{So}` general category.
+  LAST_DOMAIN_SEGMENT   = "(?:[a-zA-Z0-9\\-\\p{So}]+)"
+  OTHER_DOMAIN_SEGMENTS = "(?:[a-zA-Z0-9\\p{So}\\-_]+)"
+  DOMAIN_NAME           = "(?:" + OTHER_DOMAIN_SEGMENTS + "\\.)*" + OTHER_DOMAIN_SEGMENTS
+  VALID_DOMAIN_NAME     = Regex.new("^(?:" + OTHER_DOMAIN_SEGMENTS + "\\.)*(?:" + LAST_DOMAIN_SEGMENT + "\\.)+" + LAST_DOMAIN_SEGMENT + "$")
+  VALID_URL_PATH        = "(?:/[^\\s<]*)?"
+
+  WWW_AUTO_LINK            = Regex.new("www\\." + DOMAIN_NAME + VALID_URL_PATH)
+  XMPP_AUTO_LINK           = Regex.new("xmpp:[A-Za-z0-9]+@" + DOMAIN_NAME + VALID_URL_PATH)
+  MAILTO_AUTO_LINK         = Regex.new("mailto:[A-Za-z0-9]+@" + DOMAIN_NAME)
+  PROTOCOL_AUTO_LINK       = Regex.new("(?:http|https|ftp)://" + DOMAIN_NAME + VALID_URL_PATH)
+  EXTENDED_EMAIL_AUTO_LINK = Regex.new("[a-zA-Z0-9.+_-]+@[a-zA-Z0-9](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9_-]+)+")
+
+  property refmap : Hash(String, Tuple(String, String))
+  @text : String = ""
+  @pos : Int32 = 0
+  # The last `@` in the text, so e-mail autolinks are only looked for
+  # before it.
+  @last_at : Int32 = -1
+  @delimiters : Delimiter?
+  @brackets : Bracket?
+
+  def initialize(@options : Options)
+    @refmap = {} of String => Tuple(String, String)
+  end
+
+  def parse(node : Node) : Nil
+    @pos = 0
+    @delimiters = nil
+    @brackets = nil
+    @text = node.text.strip
+    @last_at = @text.rindex('@') || -1
+    while process_line(node)
+    end
+    node.text = ""
+    process_delimiters(nil)
+  end
+
+  private def process_line(node : Node) : Bool
+    char = char_at?(@pos)
+    return false unless char
+
+    res = case char
+          when '\n'
+            newline(node)
+          when '\\'
+            backslash(node)
+          when '`'
+            backtick(node)
+          when '*', '_'
+            handle_delim(char, node)
+          when '~'
+            @options.gfm ? handle_delim(char, node) : string(node)
+          when '\'', '"'
+            @options.smart && handle_delim(char, node)
+          when '['
+            open_bracket(node)
+          when '!'
+            bang(node)
+          when ']'
+            close_bracket(node)
+          when '<'
+            auto_link(node) || html_tag(node)
+          when '&'
+            entity(node)
+          when ':'
+            emoji(node)
+          else
+            if @options.autolink
+              extended_autolink(node) || string(node)
+            else
+              string(node)
+            end
+          end
+
+    unless res
+      node.append_child(text(@text[@pos, 1]))
+      @pos += 1
+    end
+    true
+  end
+
+  private def newline(node : Node) : Bool
+    @pos += 1
+    last_child = node.last_child
+    if last_child && last_child.type == NodeType::Text && last_child.text.ends_with?(' ')
+      t = last_child.text
+      hard_break = t.bytesize > 1 && t[t.bytesize - 2] == ' '
+      last_child.text = t.rstrip(' ')
+      node.append_child(Node.new(hard_break ? NodeType::LineBreak : NodeType::SoftBreak))
+    else
+      node.append_child(Node.new(NodeType::SoftBreak))
+    end
+    while char_at?(@pos) == ' '
+      @pos += 1
+    end
+    true
+  end
+
+  private def backslash(node : Node) : Bool
+    @pos += 1
+    c = char_at?(@pos)
+    if c == '\n'
+      @pos += 1
+      node.append_child(Node.new(NodeType::LineBreak))
+    elsif c && TextUtil.escapable?(c)
+      node.append_child(text(@text[@pos, 1]))
+      @pos += 1
+    else
+      node.append_child(text("\\"))
+    end
+    true
+  end
+
+  private def backtick(node : Node) : Bool
+    start_pos = @pos
+    while char_at?(@pos) == '`'
+      @pos += 1
+    end
+    return false if start_pos == @pos
+
+    num_ticks = @pos - start_pos
+    after_open_ticks = @pos
+    while m = TICKS.match(@text, @pos)
+      @pos = m.byte_end(0)
+      if m[0].bytesize == num_ticks
+        child = Node.new(NodeType::Code)
+        body_start = after_open_ticks
+        body_size = (@pos - num_ticks) - after_open_ticks
+        child_text = @text[body_start, body_size].gsub('\n', ' ')
+        if child_text.bytesize >= 2 && child_text[0] == ' ' &&
+           child_text[child_text.bytesize - 1] == ' ' && has_non_space?(child_text)
+          child_text = child_text[1, child_text.bytesize - 2]
+        end
+        child.text = child_text
+        node.append_child(child)
+        return true
+      end
+    end
+
+    @pos = after_open_ticks
+    node.append_child(text("`" * num_ticks))
+    true
+  end
+
+  private def has_non_space?(text : String) : Bool
+    i = 0
+    while i < text.bytesize
+      return true if text[i] != ' '
+      i += 1
+    end
+    false
+  end
+
+  private def bang(node : Node) : Bool
+    start_pos = @pos
+    @pos += 1
+    if char_at?(@pos) == '['
+      @pos += 1
+      child = text("![")
+      node.append_child(child)
+      add_bracket(child, start_pos + 1, true)
+    else
+      node.append_child(text("!"))
+    end
+    true
+  end
+
+  private def add_bracket(node : Node, index : Int32, image : Bool) : Nil
+    if b = @brackets
+      b.bracket_after = true
+    end
+    @brackets = Bracket.new(node, @brackets, @delimiters, index, image)
+  end
+
+  private def remove_bracket : Nil
+    if b = @brackets
+      @brackets = b.previous
+    end
+  end
+
+  private def open_bracket(node : Node) : Bool
+    start_pos = @pos
+    @pos += 1
+    child = text("[")
+    node.append_child(child)
+    add_bracket(child, start_pos, false)
+    true
+  end
+
+  private def close_bracket(node : Node) : Bool
+    title : String? = ""
+    dest : String? = ""
+    matched = false
+    @pos += 1
+    start_pos = @pos
+
+    opener = @brackets
+    unless opener
+      node.append_child(text("]"))
+      return true
+    end
+
+    unless opener.active
+      node.append_child(text("]"))
+      remove_bracket
+      return true
+    end
+
+    is_image = opener.image
+    save_pos = @pos
+
+    # An inline link: `(destination "title")`.
+    if char_at?(@pos) == '('
+      @pos += 1
+      spnl
+      dest = link_destination
+      if dest
+        spnl
+        before = char_at?(@pos - 1)
+        if before && TextUtil.ascii_whitespace?(before)
+          title = link_title
+        end
+        title = "" unless title
+        spnl
+        if char_at?(@pos) == ')'
+          @pos += 1
+          matched = true
+        end
+      end
+      @pos = save_pos unless matched
+    end
+
+    # A reference link: full, collapsed or shortcut.
+    unless matched
+      ref_label : String? = nil
+      before_label = @pos
+      label_size = link_label
+      if label_size > 2
+        ref_label = TextUtil.normalize_reference(@text[before_label, label_size + 1])
+      elsif !opener.bracket_after
+        byte_count = start_pos - opener.index
+        ref_label = byte_count > 0 ? TextUtil.normalize_reference(@text[opener.index, byte_count]) : nil
+      end
+      @pos = save_pos if label_size == 0
+
+      if ref_label
+        if link = @refmap[ref_label]?
+          dest = link[0]
+          title = link[1]
+          matched = true
+        end
+      end
+    end
+
+    if matched
+      child = Node.new(is_image ? NodeType::Image : NodeType::Link)
+      child.destination = dest || ""
+      child.title = title || ""
+
+      tmp = opener.node.next_sibling
+      while tmp
+        next_node = tmp.next_sibling
+        tmp.unlink
+        child.append_child(tmp)
+        tmp = next_node
+      end
+
+      node.append_child(child)
+      process_delimiters(opener.previous_delimiter)
+      remove_bracket
+      opener.node.unlink
+
+      # No links inside links: every `[` before this one goes inactive.
+      unless is_image
+        o = @brackets
+        while o
+          o.active = false unless o.image
+          o = o.previous
+        end
+      end
+    else
+      remove_bracket
+      @pos = start_pos
+      node.append_child(text("]"))
+    end
+    true
+  end
+
+  private def process_delimiters(stack_bottom : Delimiter?) : Nil
+    closer = @delimiters
+    while closer
+      previous = closer.previous
+      break if previous == stack_bottom
+      closer = previous
+    end
+
+    if closer
+      openers_bottom = {} of Char => Delimiter?
+      openers_bottom['_'] = stack_bottom
+      openers_bottom['*'] = stack_bottom
+      openers_bottom['\''] = stack_bottom
+      openers_bottom['"'] = stack_bottom
+      openers_bottom['~'] = stack_bottom
+
+      while closer
+        closer_char = closer.char
+
+        unless closer.can_close
+          closer = closer.next_delim
+          next
+        end
+
+        opener = closer.previous
+        opener_found = false
+        odd_match = false
+        bottom = openers_bottom[closer_char]?
+        while opener && opener != stack_bottom && opener != bottom
+          odd_match = (closer.can_open || opener.can_close) &&
+                      closer.orig_delims % 3 != 0 &&
+                      (opener.orig_delims + closer.orig_delims) % 3 == 0
+          if opener.char == closer.char && opener.can_open && !odd_match
+            opener_found = true
+            break
+          end
+          opener = opener.previous
+        end
+        opener = nil unless opener_found
+
+        old_closer = closer
+
+        case closer_char
+        when '*', '_', '~'
+          if opener
+            use_delims = (closer.num_delims >= 2 && opener.num_delims >= 2) ? 2 : 1
+
+            if closer_char == '~' && (closer.num_delims > 2 || opener.num_delims > 2 ||
+               closer.num_delims != opener.num_delims)
+              closer = closer.next_delim
+              next
+            end
+
+            opener_inl = opener.node
+            closer_inl = closer.node
+            opener.num_delims = opener.num_delims - use_delims
+            closer.num_delims = closer.num_delims - use_delims
+            opener_inl.text = opener_inl.text[0, opener_inl.text.bytesize - use_delims]
+            closer_inl.text = closer_inl.text[0, closer_inl.text.bytesize - use_delims]
+
+            emph = if closer_char == '~'
+                     Node.new(NodeType::Strikethrough)
+                   elsif use_delims == 1
+                     Node.new(NodeType::Emphasis)
+                   else
+                     Node.new(NodeType::Strong)
+                   end
+
+            tmp = opener_inl.next_sibling
+            while tmp && tmp != closer_inl
+              next_node = tmp.next_sibling
+              tmp.unlink
+              emph.append_child(tmp)
+              tmp = next_node
+            end
+            opener_inl.insert_after(emph)
+
+            remove_delimiter_between(opener, closer)
+
+            if opener.num_delims == 0
+              opener_inl.unlink
+              remove_delimiter(opener)
+            end
+
+            if closer.num_delims == 0
+              closer_inl.unlink
+              tmp_stack = closer.next_delim
+              remove_delimiter(closer)
+              closer = tmp_stack
+            end
+          else
+            closer = closer.next_delim
+          end
+        when '\''
+          closer.node.text = "\u{2019}"
+          if opener
+            opener.node.text = "\u{2018}"
+          end
+          closer = closer.next_delim
+        when '"'
+          closer.node.text = "\u{201D}"
+          if opener
+            opener.node.text = "\u{201C}"
+          end
+          closer = closer.next_delim
+        end
+
+        if !opener && !odd_match
+          openers_bottom[closer_char] = old_closer.previous
+          remove_delimiter(old_closer) unless old_closer.can_open
+        end
+      end
+    end
+
+    while (current = @delimiters) && current != stack_bottom
+      remove_delimiter(current)
+    end
+  end
+
+  # -- Autolinks and raw HTML -------------------------------------------------
+
+  private def auto_link(node : Node) : Bool
+    if m = EMAIL_AUTO_LINK.match_at(@text, @pos)
+      @pos = m.byte_end(0)
+      node.append_child(link(m[0], true, false))
+      return true
+    end
+    if m = AUTO_LINK.match_at(@text, @pos)
+      @pos = m.byte_end(0)
+      node.append_child(link(m[0], false, false))
+      return true
+    end
+    false
+  end
+
+  private def email_char?(c : Char) : Bool
+    c.ord < 128 && (c.alphanumeric? || c == '.' || c == '+' || c == '-' || c == '_')
+  end
+
+  # Whether an extended autolink may begin here: `www.`
+  # not after `/`, `http(s)://` not after `[`, `ftp://`, `xmpp:` and
+  # `mailto:` not after `<`, and an e-mail address not in the middle of
+  # another word.
+  private def autolink_may_start?(c : Char) : Bool
+    prev = @pos == 0 ? '\n' : @text[@pos - 1]
+    case c
+    when 'w'           then return true if prev != '/'
+    when 'h'           then return true if prev != '['
+    when 'f', 'x', 'm' then return true if prev != '<'
+    end
+    @pos < @last_at && email_char?(c) && !email_char?(prev)
+  end
+
+  # `www.`, `http://`, `https://`, `ftp://`, `xmpp:`, `mailto:` and bare
+  # e-mail addresses (GFM's extension). The trailing punctuation a sentence
+  # puts after a link stays text.
+  private def extended_autolink(node : Node) : Bool
+    c = @text[@pos]
+    return false unless autolink_may_start?(c)
+    prev = @pos == 0 ? '\n' : @text[@pos - 1]
+    if c == 'w' && prev != '/'
+      if m = WWW_AUTO_LINK.match_at(@text, @pos)
+        return emit_extended(node, m[0], false, true)
+      end
+    elsif (c == 'h' && prev != '[') || (c == 'f' && prev != '<')
+      if m = PROTOCOL_AUTO_LINK.match_at(@text, @pos)
+        return emit_extended(node, m[0], false, false)
+      end
+    elsif c == 'x' && prev != '<'
+      if m = XMPP_AUTO_LINK.match_at(@text, @pos)
+        return emit_extended(node, m[0], false, false)
+      end
+    elsif c == 'm' && prev != '<'
+      if m = MAILTO_AUTO_LINK.match_at(@text, @pos)
+        return emit_extended(node, m[0], false, false)
+      end
+    end
+    if @pos < @last_at && email_char?(c) && !email_char?(prev)
+      if m = EXTENDED_EMAIL_AUTO_LINK.match_at(@text, @pos)
+        matched = m[0]
+        last = matched[matched.bytesize - 1]
+        # An address may not end in `-` or `_`; a final `.` is punctuation.
+        if last == '-' || last == '_'
+          return false
+        end
+        trimmed = matched.rstrip('.')
+        @pos += trimmed.bytesize
+        node.append_child(link(trimmed, true, false))
+        return true
+      end
+    end
+    false
+  end
+
+  private def emit_extended(node : Node, matched : String, email : Bool, add_proto : Bool) : Bool
+    clean = autolink_cleanup(matched)
+    return false if clean.empty?
+    @pos += clean.bytesize
+    node.append_child(link(clean, email, add_proto))
+    true
+  end
+
+  private def autolink_cleanup(text : String) : String
+    return text if text.empty?
+    t = text
+    while t.ends_with?(")") && t.count(')') > t.count('(')
+      t = t[0, t.bytesize - 1]
+    end
+    while t.bytesize > 0 && "\"'?!.,:*~_".index(t[t.bytesize - 1]) != nil
+      t = t[0, t.bytesize - 1]
+      while t.ends_with?(")") && t.count(')') > t.count('(')
+        t = t[0, t.bytesize - 1]
+      end
+    end
+    # A trailing entity reference is not part of the link.
+    if t.ends_with?(";") && t.includes?("&")
+      amp = t.rindex('&')
+      if amp && HTML_ENTITY.match?(t[amp, t.bytesize - amp])
+        t = t[0, amp]
+      end
+    end
+    host = autolink_host(t)
+    if host && !VALID_DOMAIN_NAME.match?(host)
+      return ""
+    end
+    t
+  end
+
+  # The host of a `www.` or `scheme://` link, as far as GFM checks it.
+  private def autolink_host(text : String) : String?
+    rest = text
+    if text.starts_with?("www.")
+      rest = text
+    elsif i = text.index("://")
+      rest = text[i + 3, text.bytesize - i - 3]
+    else
+      return nil
+    end
+    stop = rest.bytesize
+    i = 0
+    while i < rest.bytesize
+      ch = rest[i]
+      if ch == '/' || ch == '?' || ch == '#' || ch == ':'
+        stop = i
+        break
+      end
+      i += 1
+    end
+    rest[0, stop]
+  end
+
+  private def html_tag(node : Node) : Bool
+    pattern = @options.gfm ? TextUtil::HTML_TAG_GFM : TextUtil::HTML_TAG
+    if m = pattern.match_at(@text, @pos)
+      @pos = m.byte_end(0)
+      t = m[0]
+      t = TextUtil.escape_disallowed_html(t) if @options.tagfilter
+      child = Node.new(NodeType::HTMLInline)
+      child.text = t
+      node.append_child(child)
+      true
+    else
+      false
+    end
+  end
+
+  # -- Entities and emoji -----------------------------------------------------
+
+  private def entity(node : Node) : Bool
+    return false unless char_at?(@pos) == '&'
+    body = ""
+    if char_at?(@pos + 1) == '#'
+      m = NUMERIC_HTML_ENTITY.match_at(@text, @pos)
+      return false unless m
+      @pos = m.byte_end(0)
+      whole = m[0]
+      body = whole[1, whole.bytesize - 2]
+    else
+      pos = @pos + 1
+      while true
+        c = char_at?(pos)
+        pos += 1
+        return false unless c
+        break if c == ';'
+        return false unless c.ord < 128 && c.alphanumeric?
+      end
+      body = @text[@pos + 1, (pos - 1) - (@pos + 1)]
+      return false if body.empty?
+      decoded = TextUtil.decode_entity(body)
+      # An unknown name comes back as written: then `&` is just text.
+      return false if decoded == "&" + body + ";"
+      @pos = pos
+      node.append_child(text(decoded))
+      return true
+    end
+    node.append_child(text(TextUtil.decode_entity(body)))
+    true
+  end
+
+  private def emoji(node : Node) : Bool
+    return false unless @options.emoji
+    return false unless char_at?(@pos) == ':'
+    pos = @pos + 1
+    while true
+      c = char_at?(pos)
+      pos += 1
+      return false unless c
+      break if c == ':'
+      ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '+' || c == '-' || c == '_'
+      return false unless ok
+    end
+    name = @text[@pos + 1, (pos - 1) - (@pos + 1)]
+    if glyph = EmojiTable::MAP[name]?
+      @pos = pos
+      node.append_child(text(glyph))
+      true
+    else
+      false
+    end
+  end
+
+  # -- Plain text -------------------------------------------------------------
+
+  private def string(node : Node) : Bool
+    start_pos = @pos
+    while c = char_at?(@pos)
+      break unless main_char?(c)
+      if @options.autolink && @pos > start_pos && autolink_break?(c)
+        break
+      end
+      @pos += 1
+    end
+    return false if start_pos == @pos
+
+    t = @text[start_pos, @pos - start_pos]
+    if @options.smart
+      t = t.gsub("...", "\u{2026}")
+      t = t.gsub(DASH) do |chars, _m|
+        en_count = 0
+        em_count = 0
+        n = chars.bytesize
+        if n % 3 == 0
+          em_count = n // 3
+        elsif n % 2 == 0
+          en_count = n // 2
+        elsif n % 3 == 2
+          en_count = 1
+          em_count = (n - 2) // 3
+        else
+          en_count = 2
+          em_count = (n - 4) // 3
+        end
+        "\u{2014}" * em_count + "\u{2013}" * en_count
+      end
+    end
+    node.append_child(text(t))
+    true
+  end
+
+  # Where an extended autolink could begin, so plain text stops there and
+  # lets `process_line` try it: at every `w`, at a scheme's
+  # first letter after whitespace, `*`, `_`, `~` or `(`, and at the start
+  # of a word with an `@` somewhere after it.
+  private def autolink_break?(c : Char) : Bool
+    prev = @text[@pos - 1]
+    return prev != '/' if c == 'w'
+    if c == 'h' || c == 'f' || c == 'x' || c == 'm'
+      return true if "*_~( \n\t".index(prev) != nil
+    end
+    @pos < @last_at && email_char?(c) && !email_char?(prev)
+  end
+
+  private def main_char?(c : Char) : Bool
+    case c
+    when '\n', '`', '[', ']', '\\', '!', '<', '&', '*', '_', '\'', '"', ':'
+      false
+    when '~'
+      !@options.gfm
+    else
+      true
+    end
+  end
+
+  # -- Links ------------------------------------------------------------------
+
+  private def link(matched : String, email : Bool, add_proto : Bool) : Node
+    dest = matched.lstrip('<').rstrip('>')
+    destination = email && !dest.starts_with?("mailto:") ? "mailto:" + dest : dest
+    destination = "http://" + destination if add_proto
+    node = Node.new(NodeType::Link)
+    node.title = ""
+    node.destination = TextUtil.normalize_uri(destination)
+    node.append_child(text(dest))
+    node
+  end
+
+  # The size of a link label at the parser, `[` to `]`, less one; 0 when
+  # there is none.
+  private def link_label : Int32
+    m = LINK_LABEL.match_at(@text, @pos)
+    return 0 unless m
+    label = m[0]
+    if label.size <= 1001 && (!label.ends_with?("\\]") || (label.bytesize >= 3 && label[label.bytesize - 3] == '\\'))
+      @pos = m.byte_end(0)
+      label.bytesize - 1
+    else
+      0
+    end
+  end
+
+  private def link_title : String?
+    m = LINK_TITLE.match_at(@text, @pos)
+    return nil unless m
+    @pos = m.byte_end(0)
+    t = m[0]
+    TextUtil.decode_entities_string(t[1, t.bytesize - 2])
+  end
+
+  private def link_destination : String?
+    dest : String? = nil
+    if m = LINK_DESTINATION_BRACES.match_at(@text, @pos)
+      @pos = m.byte_end(0)
+      t = m[0]
+      dest = t[1, t.bytesize - 2]
+    elsif char_at?(@pos) != '<'
+      save_pos = @pos
+      open_parens = 0
+      while c = char_at?(@pos)
+        if c == '\\'
+          @pos += 1
+          nc = char_at?(@pos)
+          @pos += 1 if nc && TextUtil.escapable?(nc)
+        elsif c == '('
+          @pos += 1
+          open_parens += 1
+        elsif c == ')'
+          break if open_parens < 1
+          @pos += 1
+          open_parens -= 1
+        elsif TextUtil.ascii_whitespace?(c) || c.ord < 0x20
+          break
+        else
+          @pos += 1
+        end
+      end
+      return nil if open_parens != 0
+      dest = @text[save_pos, @pos - save_pos]
+    end
+    if d = dest
+      TextUtil.normalize_uri(TextUtil.decode_entities_string(d))
+    else
+      nil
+    end
+  end
+
+  private def handle_delim(char : Char, node : Node) : Bool
+    res = scan_delims(char)
+    return false unless res
+    num_delims = res[0]
+    start_pos = @pos
+    @pos += num_delims
+    t = if char == '\''
+          "\u{2019}"
+        elsif char == '"'
+          "\u{201C}"
+        else
+          @text[start_pos, @pos - start_pos]
+        end
+    child = text(t)
+    node.append_child(child)
+
+    delimiter = Delimiter.new(char, num_delims, num_delims, child, @delimiters, nil, res[1], res[2])
+    if prev = delimiter.previous
+      prev.next_delim = delimiter
+    end
+    @delimiters = delimiter
+    true
+  end
+
+  private def remove_delimiter(delimiter : Delimiter) : Nil
+    if prev = delimiter.previous
+      prev.next_delim = delimiter.next_delim
+    end
+    if nxt = delimiter.next_delim
+      nxt.previous = delimiter.previous
+    else
+      @delimiters = delimiter.previous
+    end
+  end
+
+  private def remove_delimiter_between(bottom : Delimiter, top : Delimiter) : Nil
+    if bottom.next_delim != top
+      bottom.next_delim = top
+      top.previous = bottom
+    end
+  end
+
+  # How many delimiters are in the run at the parser, and whether it can
+  # open and close emphasis (CommonMark's left- and right-flanking rules).
+  private def scan_delims(char : Char) : Tuple(Int32, Bool, Bool)?
+    num_delims = 0
+    start_pos = @pos
+    if char == '\'' || char == '"'
+      num_delims += 1
+      @pos += 1
+    else
+      while char_at?(@pos) == char
+        num_delims += 1
+        @pos += 1
+      end
+    end
+    if num_delims == 0
+      @pos = start_pos
+      return nil
+    end
+
+    char_before = start_pos == 0 ? '\n' : TextUtil.char_before(@text, start_pos)
+    char_after = TextUtil.char_at(@text, @pos) || '\n'
+
+    after_is_whitespace = char_after.whitespace?
+    after_is_punctuation = TextUtil.punctuation?(char_after)
+    before_is_whitespace = char_before.whitespace?
+    before_is_punctuation = TextUtil.punctuation?(char_before)
+
+    left_flanking = !after_is_whitespace &&
+                    (!after_is_punctuation || before_is_whitespace || before_is_punctuation)
+    right_flanking = !before_is_whitespace &&
+                     (!before_is_punctuation || after_is_whitespace || after_is_punctuation)
+
+    can_open = false
+    can_close = false
+    if char == '_'
+      can_open = left_flanking && (!right_flanking || before_is_punctuation)
+      can_close = right_flanking && (!left_flanking || after_is_punctuation)
+    elsif char == '\'' || char == '"'
+      can_open = left_flanking && !right_flanking
+      can_close = right_flanking
+    else
+      can_open = left_flanking
+      can_close = right_flanking
+    end
+
+    @pos = start_pos
+    {num_delims, can_open, can_close}
+  end
+
+  # A link reference definition at the start of *text*: recorded in
+  # *refmap* (the first definition of a label wins), answering the bytes it
+  # took, or 0 when there is none.
+  def reference(text : String, refmap : Hash(String, Tuple(String, String))) : Int32
+    @text = text
+    @pos = 0
+    startpos = @pos
+    match_chars = link_label
+    return 0 if match_chars == 0
+    raw_label = @text[0, match_chars + 1]
+
+    if char_at?(@pos) == ':'
+      @pos += 1
+    else
+      @pos = startpos
+      return 0
+    end
+
+    spnl
+    save_pos = @pos
+    dest = link_destination
+    if dest.nil? || (dest.empty? && !(@pos == save_pos + 2 && @text[save_pos, 2] == "<>"))
+      @pos = startpos
+      return 0
+    end
+
+    before_title = @pos
+    spnl
+    title : String? = nil
+    title = link_title if @pos != before_title
+    unless title
+      title = ""
+      @pos = before_title
+    end
+
+    at_line_end = true
+    unless space_at_end_of_line?
+      if title.empty?
+        at_line_end = false
+      else
+        title = ""
+        @pos = before_title
+        at_line_end = space_at_end_of_line?
+      end
+    end
+
+    unless at_line_end
+      @pos = startpos
+      return 0
+    end
+
+    normal_label = TextUtil.normalize_reference(raw_label)
+    if normal_label.empty?
+      @pos = startpos
+      return 0
+    end
+
+    unless refmap.has_key?(normal_label)
+      refmap[normal_label] = {dest, title}
+    end
+    @pos - startpos
+  end
+
+  private def space_at_end_of_line? : Bool
+    while char_at?(@pos) == ' ' || char_at?(@pos) == '\t'
+      @pos += 1
+    end
+    c = char_at?(@pos)
+    if c == '\n'
+      @pos += 1
+      true
+    elsif c.nil?
+      true
+    else
+      false
+    end
+  end
+
+  # Spaces, tabs and at most one newline.
+  private def spnl : Bool
+    seen_newline = false
+    while c = char_at?(@pos)
+      if !seen_newline && c == '\n'
+        seen_newline = true
+      elsif c != ' ' && c != '\t'
+        break
+      end
+      @pos += 1
+    end
+    true
+  end
+
+  private def text(content : String) : Node
+    node = Node.new(NodeType::Text)
+    node.text = content
+    node
+  end
+
+  # The byte at *index* as a character, which is the character itself for
+  # the ASCII the syntax is made of; nil past the end.
+  private def char_at?(index : Int32) : Char?
+    @text[index]?
+  end
+end
