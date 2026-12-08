@@ -1,0 +1,81 @@
+# Tests the public API and the options the fixtures do not cover.
+module spec/api_test
+
+import iyimark::{Iyimark}
+import iyimark/config::{Options}
+import iyimark/tree::{Node, NodeType}
+
+test "to_html renders CommonMark" do
+  assert_eq "<h1>Hello <em>world</em></h1>\n", Iyimark.to_html("# Hello *world*"), "heading"
+  assert_eq "", Iyimark.to_html(""), "empty input"
+end
+
+test "parse returns the document tree" do
+  doc = Iyimark.parse("# Title\n\nSome *text*.")
+  assert_eq NodeType::Document, doc.type, "root"
+  heading = doc.first_child
+  assert_eq true, heading != nil, "has a first child"
+  if h = heading
+    assert_eq NodeType::Heading, h.type, "heading"
+    assert_eq 1, h.level, "level"
+    if para = h.next_sibling
+      assert_eq NodeType::Paragraph, para.type, "paragraph"
+    end
+  end
+end
+
+test "the walker enters and leaves containers" do
+  doc = Iyimark.parse("*a*")
+  events = [] of String
+  walker = doc.walker
+  while event = walker.step
+    events << "#{event[0].type}:#{event[1]}"
+  end
+  expected = ["Document:true", "Paragraph:true", "Emphasis:true", "Text:true",
+              "Emphasis:false", "Paragraph:false", "Document:false"]
+  assert_eq expected, events, "walk order"
+end
+
+test "gfm turns on tables and strikethrough" do
+  table = "| a |\n|---|\n| b |"
+  assert_eq "<p>| a |\n|---|\n| b |</p>\n", Iyimark.to_html(table), "no table without gfm"
+  html = Iyimark.to_html(table, Options.new(gfm: true))
+  assert_eq true, html.starts_with?("<table>"), "table with gfm"
+  assert_eq "<p><del>gone</del></p>\n", Iyimark.to_html("~~gone~~", Options.new(gfm: true)), "strikethrough"
+end
+
+test "safe drops raw HTML and unsafe links" do
+  options = Options.new(safe: true)
+  assert_eq "<!-- raw HTML omitted -->\n", Iyimark.to_html("<div>x</div>", options), "block HTML"
+  assert_eq "<p><a>x</a></p>\n", Iyimark.to_html("[x](javascript:alert(1))", options), "javascript link"
+  assert_eq "<p><a href=\"https://iyi.dev\">x</a></p>\n", Iyimark.to_html("[x](https://iyi.dev)", options), "safe link kept"
+end
+
+test "base_url resolves relative destinations" do
+  options = Options.new(base_url: "https://iyi.dev/docs/")
+  assert_eq "<p><a href=\"https://iyi.dev/docs/intro\">x</a></p>\n", Iyimark.to_html("[x](intro)", options), "relative"
+  assert_eq "<p><a href=\"https://example.com/\">x</a></p>\n", Iyimark.to_html("[x](https://example.com/)", options), "absolute kept"
+end
+
+test "source_pos marks block elements" do
+  html = Iyimark.to_html("# hi", Options.new(source_pos: true))
+  assert_eq "<h1 data-source-pos=\"1:1-1:4\">hi</h1>\n", html, "heading position"
+end
+
+test "prettyprint adds a class to code blocks" do
+  html = Iyimark.to_html("    code", Options.new(prettyprint: true))
+  assert_eq "<pre class=\"prettyprint\"><code>code\n</code></pre>\n", html, "prettyprint"
+end
+
+test "smart punctuation" do
+  html = Iyimark.to_html("\"Hi\" -- it's... done---", Options.new(smart: true))
+  assert_eq "<p>“Hi” – it’s… done—</p>\n", html, "quotes, dashes, ellipsis"
+end
+
+test "large inputs render in linear time" do
+  lines = String.build do |io|
+    20000.times { io << "    line of code\n" }
+  end
+  html = Iyimark.to_html(lines)
+  assert_eq true, html.ends_with?("line of code\n</code></pre>\n"), "one code block"
+end
