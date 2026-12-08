@@ -1,0 +1,80 @@
+# Runs fixture files and reports each one's results; `iyi test` runs the
+# same fixtures, and this is the tool for looking into a failure.
+#
+#     iyi run spec/runner.iyi -- spec/fixtures/spec.txt
+#     iyi run spec/runner.iyi -- --gfm -v spec/fixtures/gfm-spec.txt
+#
+# --gfm and --smart turn the option on for every example in the files;
+# -v prints the Markdown, expected and actual HTML of each failure;
+# --only N runs example N alone.
+module spec/runner
+
+import iyimark::{Iyimark}
+import spec/support::{Example, ExampleFile}
+import std/text
+
+# *text* with spaces and tabs made visible.
+def visible(text : String) : String
+  text.gsub(" ", "␣").gsub("\t", "→")
+end
+
+args = Program.args
+paths = [] of String
+gfm = false
+smart = false
+verbose = false
+only = -1
+i = 0
+while i < args.size
+  arg = args[i]
+  if arg == "--gfm"
+    gfm = true
+  elsif arg == "--smart"
+    smart = true
+  elsif arg == "-v"
+    verbose = true
+  elsif arg == "--only" && i + 1 < args.size
+    i += 1
+    only = args[i].to_i
+  else
+    paths << arg
+  end
+  i += 1
+end
+
+total_pass = 0
+total_fail = 0
+total_pending = 0
+paths.each do |path|
+  pass = 0
+  fail = 0
+  pending = 0
+  failed = [] of Int32
+  ExampleFile.parse(File.read(path)).each do |ex|
+    next if only >= 0 && ex.number != only
+    if ex.passes?(gfm, smart)
+      pass += 1
+    elsif ex.pending
+      pending += 1
+    else
+      fail += 1
+      failed << ex.number
+      if verbose
+        puts "--- #{path} example #{ex.number} (line #{ex.line}, #{ex.section})"
+        puts "markdown:"
+        puts visible(ex.input)
+        puts "expected:"
+        puts visible(ex.expected)
+        puts "actual:"
+        puts visible(Iyimark.to_html(ex.input, ex.options(gfm, smart)))
+      end
+    end
+  end
+  puts "#{path}: #{pass} passed, #{fail} failed, #{pending} pending"
+  puts "  failed: #{failed.join(", ")}" unless failed.empty?
+  total_pass += pass
+  total_fail += fail
+  total_pending += pending
+end
+puts "total: #{total_pass} passed, #{total_fail} failed, #{total_pending} pending"
+exit(total_fail == 0 ? 0 : 1)

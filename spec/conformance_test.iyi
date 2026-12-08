@@ -1,0 +1,38 @@
+# Runs every example in spec/fixtures. A pending example is a known gap and
+# is allowed to fail; any other failure names the example numbers, which
+# `iyi run spec/runner.iyi -- -v --only N FILE` shows in full.
+module spec/conformance_test
+
+import spec/support::{ExampleFile}
+
+test "CommonMark spec" do
+  assert_eq [] of Int32, ExampleFile.failures("spec/fixtures/spec.txt"), "spec.txt"
+end
+
+test "regressions" do
+  assert_eq [] of Int32, ExampleFile.failures("spec/fixtures/regression.txt"), "regression.txt"
+end
+
+test "smart punctuation" do
+  assert_eq [] of Int32, ExampleFile.failures("spec/fixtures/smart_punct.txt", smart: true), "smart_punct.txt"
+end
+
+test "GFM spec" do
+  assert_eq [] of Int32, ExampleFile.failures("spec/fixtures/gfm-spec.txt", gfm: true), "gfm-spec.txt"
+end
+
+test "GFM extensions" do
+  assert_eq [] of Int32, ExampleFile.failures("spec/fixtures/gfm-extensions.txt", gfm: true), "gfm-extensions.txt"
+end
+
+test "GFM regressions" do
+  assert_eq [] of Int32, ExampleFile.failures("spec/fixtures/gfm-regression.txt", gfm: true), "gfm-regression.txt"
+end
+
+test "alerts" do
+  assert_eq [] of Int32, ExampleFile.failures("spec/fixtures/alert.txt", gfm: true), "alert.txt"
+end
+
+test "emoji" do
+  assert_eq [] of Int32, ExampleFile.failures("spec/fixtures/emoji.txt", gfm: true), "emoji.txt"
+end

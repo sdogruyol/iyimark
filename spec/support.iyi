@@ -1,0 +1,115 @@
+# Reads the example files in spec/fixtures and runs their examples.
+#
+# A fixture is written the way the CommonMark spec's spec.txt is: each
+# example is a fence of 32 backticks followed by `example` and its tags, the
+# Markdown, a line holding only `.`, the expected HTML, and a closing fence.
+# `→` stands for a tab in both halves.
+#
+# The tags turn options on for one example (`gfm`, `emoji`, `tagfilter`,
+# `autolink`) or mark it `pending`: a known gap, such as footnotes, which
+# iyimark does not implement. A pending example is still run, and counts as
+# a pass when it passes.
+module spec/support
+
+import iyimark::{Iyimark}
+import iyimark/config::{Options}
+import std/text
+
+pub class Example
+  property number : Int32
+  property section : String
+  property line : Int32
+  property markdown : String = ""
+  property html : String = ""
+  property tags : Array(String)
+
+  def initialize(@number : Int32, @section : String, @line : Int32, @tags : Array(String))
+  end
+
+  def pending : Bool
+    @tags.includes?("pending")
+  end
+
+  # The options this example runs with: its own tags, plus *gfm* and
+  # *smart* when the whole file asks for them.
+  def options(gfm : Bool, smart : Bool) : Options
+    Options.new(gfm: gfm || @tags.includes?("gfm"),
+      smart: smart,
+      emoji: @tags.includes?("emoji"),
+      tagfilter: @tags.includes?("tagfilter"),
+      autolink: @tags.includes?("autolink"))
+  end
+
+  # The Markdown as the renderer gets it.
+  def input : String
+    @markdown.gsub("→", "\t").chomp
+  end
+
+  def expected : String
+    @html.gsub("→", "\t")
+  end
+
+  # Whether iyimark renders this example as expected. `<IGNORE>` asks only
+  # that it renders at all.
+  def passes?(gfm : Bool, smart : Bool) : Bool
+    actual = Iyimark.to_html(input, options(gfm, smart))
+    expected == "<IGNORE>\n" || actual == expected
+  end
+end
+
+pub struct ExampleFile
+  FENCE = "`" * 32
+
+  # Every example in *text*, numbered from 1.
+  def self.parse(text : String) : Array(Example)
+    examples = [] of Example
+    section = ""
+    in_test = false
+    in_result = false
+    current : Example? = nil
+    line_number = 0
+    count = 0
+    text.lines.each do |raw|
+      line_number += 1
+      line = raw.rstrip('\r')
+      if !in_test && !in_result && line.starts_with?(FENCE + " example")
+        in_test = true
+        count += 1
+        tags = line[FENCE.bytesize + 8, line.bytesize - FENCE.bytesize - 8].split
+        current = Example.new(count, section, line_number, tags)
+      elsif in_test && line == "."
+        in_test = false
+        in_result = true
+      elsif in_result && line.starts_with?(FENCE)
+        in_result = false
+        if c = current
+          examples << c
+        end
+        current = nil
+      elsif in_test
+        if c = current
+          c.markdown = c.markdown + line + "\n"
+        end
+      elsif in_result
+        if c = current
+          c.html = c.html + line + "\n"
+        end
+      elsif line.starts_with?("#")
+        heading = line.lstrip('#')
+        section = heading.strip if heading.starts_with?(" ")
+      end
+    end
+    examples
+  end
+
+  # The numbers of the examples in the file at *path* that fail and are not
+  # pending.
+  def self.failures(path : String, gfm : Bool = false, smart : Bool = false) : Array(Int32)
+    failed = [] of Int32
+    parse(File.read(path)).each do |example|
+      next if example.pending || example.passes?(gfm, smart)
+      failed << example.number
+    end
+    failed
+  end
+end
