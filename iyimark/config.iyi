@@ -1,0 +1,37 @@
+module iyimark/config
+
+# Rendering options. Every switch is off by default, which is plain
+# CommonMark.
+pub class Options
+  # GitHub Flavored Markdown: tables, strikethrough, task lists, alerts.
+  property gfm : Bool
+  # An anchor before every heading's text.
+  property toc : Bool
+  # Curly quotes, en and em dashes from `--` and `---`, and `...` as an
+  # ellipsis.
+  property smart : Bool
+  # A `data-source-pos` attribute on block elements.
+  property source_pos : Bool
+  # Raw HTML is replaced by a comment, and `javascript:`, `vbscript:`,
+  # `file:` and non-image `data:` links are dropped.
+  property safe : Bool
+  # A `prettyprint` class on `<pre>`, for Google code-prettify.
+  property prettyprint : Bool
+  # GitHub's `:shortcode:` emoji.
+  property emoji : Bool
+  # GFM's tag filter: `<script>`, `<style>`, `<iframe>` and the rest are
+  # escaped when they appear as raw HTML.
+  property tagfilter : Bool
+  # GFM's extended autolinks: `www.`, bare `http://` and e-mail addresses.
+  property autolink : Bool
+  # When set, relative link and image destinations are resolved against it,
+  # as HTML's `<base href>` would.
+  property base_url : String?
+
+  def initialize(@gfm : Bool = false, @toc : Bool = false, @smart : Bool = false,
+                 @source_pos : Bool = false, @safe : Bool = false,
+                 @prettyprint : Bool = false, @emoji : Bool = false,
+                 @tagfilter : Bool = false, @autolink : Bool = false,
+                 @base_url : String? = nil)
+  end
+end
