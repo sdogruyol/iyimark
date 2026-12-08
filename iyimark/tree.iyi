@@ -1,0 +1,245 @@
+module iyimark/tree
+
+# The kinds of node a document is made of.
+pub enum NodeType
+  Document
+  Paragraph
+  Text
+  Strong
+  Emphasis
+  Strikethrough
+  Link
+  Image
+  Heading
+  List
+  Item
+  BlockQuote
+  Alert
+  ThematicBreak
+  Code
+  CodeBlock
+  HTMLBlock
+  HTMLInline
+  LineBreak
+  SoftBreak
+  CustomInline
+  CustomBlock
+  Table
+  TableCell
+  TableRow
+
+  # Whether a node of this kind can have children.
+  def container? : Bool
+    case self
+    when NodeType::Document, NodeType::Paragraph, NodeType::Strong,
+         NodeType::Emphasis, NodeType::Strikethrough, NodeType::Link,
+         NodeType::Image, NodeType::Heading, NodeType::List, NodeType::Item,
+         NodeType::BlockQuote, NodeType::Alert, NodeType::CustomInline,
+         NodeType::CustomBlock, NodeType::Table, NodeType::TableRow,
+         NodeType::TableCell
+      true
+    else
+      false
+    end
+  end
+end
+
+# One node of the document tree, linked to its parent and siblings.
+#
+# What a node of one kind carries beyond the others is a typed field of its
+# own (`level`, `destination`, `list_type`, ...); a field another kind has
+# no use for keeps its default.
+pub class Node
+  property type : NodeType
+
+  # The node's text: a leaf's content, or the raw lines a block collects
+  # before its inlines are parsed. Lines are appended as pieces and joined
+  # when the text is first read, so a block of many lines costs their total
+  # size rather than its square.
+  @text : String = ""
+  @pieces : Array(String)?
+
+  # Where the node starts and ends in the source, 1-based line and column.
+  property start_line : Int32 = 1
+  property start_column : Int32 = 1
+  property end_line : Int32 = 0
+  property end_column : Int32 = 0
+
+  # Block parsing state.
+  property open : Bool = true
+  property last_line_blank : Bool = false
+  property last_line_checked : Bool = false
+
+  # Code blocks.
+  property fenced : Bool = false
+  property fence_language : String = ""
+  property fence_char : String = ""
+  property fence_length : Int32 = 0
+  property fence_offset : Int32 = 0
+
+  # Headings.
+  property level : Int32 = 0
+
+  # HTML blocks: which of the seven start conditions opened it.
+  property html_block_type : Int32 = -1
+
+  # Lists and items. `list_type` is "bullet", "ordered" or "checkbox".
+  property list_type : String = ""
+  property bullet_char : String = ""
+  property delimiter : String = ""
+  property start : Int32 = 1
+  property tight : Bool = true
+  property padding : Int32 = 0
+  property marker_offset : Int32 = 0
+  property checked : Bool = false
+
+  # Links and images.
+  property destination : String = ""
+  property title : String = ""
+
+  # GFM alerts: the kind (NOTE, TIP, ...) and the title shown.
+  property alert : String = ""
+  property alert_title : String = ""
+
+  # GFM tables.
+  property has_body : Bool = false
+  property heading : Bool = false
+  property align : String = ""
+
+  # The HTML renderer's bookkeeping for nested strong emphasis.
+  property strong_stack : Int32 = 0
+
+  property parent : Node?
+  property first_child : Node?
+  property last_child : Node?
+  property prev_sibling : Node?
+  property next_sibling : Node?
+
+  def initialize(@type : NodeType)
+  end
+
+  def text : String
+    if pieces = @pieces
+      @text = @text + pieces.join
+      @pieces = nil
+    end
+    @text
+  end
+
+  def text=(value : String) : String
+    @pieces = nil
+    @text = value
+  end
+
+  # *piece* added to the end of the text.
+  def append_text(piece : String) : Nil
+    if pieces = @pieces
+      pieces << piece
+    else
+      @pieces = [piece]
+    end
+  end
+
+  # The list fields of *other*, copied, so a list and each of its items
+  # keep their own.
+  def copy_list_data(other : Node) : Nil
+    @list_type = other.list_type
+    @bullet_char = other.bullet_char
+    @delimiter = other.delimiter
+    @start = other.start
+    @tight = other.tight
+    @padding = other.padding
+    @marker_offset = other.marker_offset
+    @checked = other.checked
+  end
+
+  def append_child(child : Node) : Nil
+    child.unlink
+    child.parent = self
+    if last = @last_child
+      last.next_sibling = child
+      child.prev_sibling = last
+      @last_child = child
+    else
+      @first_child = child
+      @last_child = child
+    end
+  end
+
+  def insert_after(sibling : Node) : Nil
+    sibling.unlink
+    nxt = @next_sibling
+    if nxt
+      nxt.prev_sibling = sibling
+    elsif parent = @parent
+      parent.last_child = sibling
+    end
+    sibling.next_sibling = nxt
+    sibling.prev_sibling = self
+    @next_sibling = sibling
+    sibling.parent = @parent
+  end
+
+  def unlink : Nil
+    prev = @prev_sibling
+    nxt = @next_sibling
+    if prev
+      prev.next_sibling = nxt
+    elsif parent = @parent
+      parent.first_child = nxt
+    end
+    if nxt
+      nxt.prev_sibling = prev
+    elsif parent = @parent
+      parent.last_child = prev
+    end
+    @parent = nil
+    @next_sibling = nil
+    @prev_sibling = nil
+  end
+
+  def walker : Walker
+    Walker.new(self)
+  end
+end
+
+# A depth-first walk over a tree that visits every container twice, once
+# entering and once leaving, and every leaf once, entering.
+pub class Walker
+  @current : Node?
+  @entering : Bool
+
+  def initialize(@root : Node)
+    @current = @root
+    @entering = true
+  end
+
+  # The next node and whether the walk is entering it, or nil at the end.
+  def step : Tuple(Node, Bool)?
+    current = @current
+    return nil unless current
+    entering = @entering
+    if entering && current.type.container?
+      if first = current.first_child
+        @current = first
+        @entering = true
+      else
+        @entering = false
+      end
+    elsif current == @root
+      @current = nil
+    elsif nxt = current.next_sibling
+      @current = nxt
+      @entering = true
+    else
+      @current = current.parent
+      @entering = false
+    end
+    {current, entering}
+  end
+
+  def resume_at(node : Node, entering : Bool) : Nil
+    @current = node
+    @entering = entering
+  end
+end
