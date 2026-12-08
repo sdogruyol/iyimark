@@ -1,0 +1,328 @@
+module iyimark/textutil
+
+import iyimark/entity_table::{EntityTable}
+import std/regex::{Regex}
+import std/unicode::{Unicode}
+import std/uri::{URI}
+import std/text
+
+# The text helpers the block and inline parsers and the renderer share:
+# entity decoding, escaping, URI normalisation, UTF-8 reading, and the raw
+# HTML patterns.
+pub struct TextUtil
+  # The ASCII punctuation a backslash can escape.
+  ESCAPABLE_CHARS = "!\"#$%&'()*+,./:;<=>?@[\\]^_`{|}~-"
+  ESCAPABLE_CLASS = "[!\"#$%&'()*+,./:;<=>?@[\\\\\\]^_`{|}~-]"
+  ESCAPED_CHAR    = "\\\\" + ESCAPABLE_CLASS
+
+  TAG_NAME             = "[A-Za-z][A-Za-z0-9-]*"
+  ATTRIBUTE_NAME       = "[a-zA-Z_:][a-zA-Z0-9:._-]*"
+  UNQUOTED_VALUE       = "[^\"'=<>`\\x00-\\x20]+"
+  SINGLE_QUOTED_VALUE  = "'[^']*'"
+  DOUBLE_QUOTED_VALUE  = "\"[^\"]*\""
+  ATTRIBUTE_VALUE      = "(?:" + UNQUOTED_VALUE + "|" + SINGLE_QUOTED_VALUE + "|" + DOUBLE_QUOTED_VALUE + ")"
+  ATTRIBUTE_VALUE_SPEC = "(?:\\s*=\\s*" + ATTRIBUTE_VALUE + ")"
+  ATTRIBUTE            = "(?:\\s+" + ATTRIBUTE_NAME + ATTRIBUTE_VALUE_SPEC + "?)"
+
+  OPEN_TAG               = "<" + TAG_NAME + ATTRIBUTE + "*\\s*/?>"
+  CLOSE_TAG              = "</" + TAG_NAME + "\\s*[>]"
+  COMMENT                = "<!---->|<!--(?:-?[^>-])(?:-?[^-])*-->"
+  PROCESSING_INSTRUCTION = "[<][?].*?[?][>]"
+  DECLARATION            = "<![A-Z]+\\s+[^>]*>"
+  CDATA                  = "<!\\[CDATA\\[[\\s\\S]*?\\]\\]>"
+
+  # Raw inline HTML, matched where the parser stands.
+  HTML_TAG = Regex.new("(?:" + OPEN_TAG + "|" + CLOSE_TAG + "|" + COMMENT + "|" +
+                       PROCESSING_INSTRUCTION + "|" + DECLARATION + "|" + CDATA + ")",
+    Regex::Options::IGNORE_CASE)
+
+  # The same with HTML's own comment syntax, which GFM follows: `<!-->` and
+  # `<!--->` are whole comments, and `--` may appear inside one.
+  HTML_COMMENT_GFM = "<!-->|<!--->|<!--[\\s\\S]*?-->"
+  HTML_TAG_GFM     = Regex.new("(?:" + OPEN_TAG + "|" + CLOSE_TAG + "|" + HTML_COMMENT_GFM + "|" +
+                               PROCESSING_INSTRUCTION + "|" + DECLARATION + "|" + CDATA + ")",
+    Regex::Options::IGNORE_CASE)
+
+  # The tags GFM's tag filter escapes.
+  DISALLOWED_HTML = Regex.new("</?\\s*(?:title|textarea|style|xmp|iframe|noembed|noframes|script|plaintext)\\b",
+    Regex::Options::IGNORE_CASE)
+
+  ENTITY_IN_TEXT     = Regex.new("&(?:[a-zA-Z0-9]{2,32};|#[xX][0-9a-fA-F]+;?|#[0-9]+;?)")
+  BACKSLASH_ESCAPE   = Regex.new(ESCAPED_CHAR)
+  WHOLE_NAMED_ENTITY = Regex.new("^&[a-zA-Z0-9_]+;$")
+
+  # Windows-1252's C1 code points, which HTML reads a numeric reference to
+  # one of as the character Windows put there.
+  DECODE_MAPPINGS = {
+    0 => 65533, 128 => 8364, 130 => 8218, 131 => 402, 132 => 8222,
+    133 => 8230, 134 => 8224, 135 => 8225, 136 => 710, 137 => 8240,
+    138 => 352, 139 => 8249, 140 => 338, 142 => 381, 145 => 8216,
+    146 => 8217, 147 => 8220, 148 => 8221, 149 => 8226, 150 => 8211,
+    151 => 8212, 152 => 732, 153 => 8482, 154 => 353, 155 => 8250,
+    156 => 339, 158 => 382, 159 => 376,
+  }
+
+  HEX_DIGITS = "0123456789ABCDEF"
+
+  # The characters a link destination keeps as they are, beyond RFC 3986's
+  # unreserved ones.
+  URI_RESERVED = "&+,()'#*!$/:;?@="
+
+  # -- Characters -----------------------------------------------------------
+
+  def self.escapable?(char : Char) : Bool
+    ESCAPABLE_CHARS.index(char) != nil
+  end
+
+  def self.space_or_tab?(char : Char?) : Bool
+    char == ' ' || char == '\t'
+  end
+
+  def self.ascii_whitespace?(char : Char) : Bool
+    char == ' ' || char == '\t' || char == '\n' || char == '\r' || char == '\f' || char == '\v'
+  end
+
+  def self.all_ascii_whitespace?(text : String) : Bool
+    i = 0
+    n = text.bytesize
+    while i < n
+      return false unless ascii_whitespace?(text[i])
+      i += 1
+    end
+    true
+  end
+
+  # Punctuation as CommonMark 0.29 has it: ASCII punctuation and Unicode's
+  # P categories.
+  def self.punctuation?(char : Char) : Bool
+    code = char.ord
+    if code < 128
+      escapable?(char)
+    else
+      Unicode.general_category(char).starts_with?("P")
+    end
+  end
+
+  # The character whose UTF-8 encoding starts at byte *index*, or nil past
+  # the end. A malformed sequence is U+FFFD.
+  def self.char_at(text : String, index : Int32) : Char?
+    n = text.bytesize
+    return nil if index < 0 || index >= n
+    b0 = text.byte_at(index).to_i
+    return b0.chr if b0 < 0x80
+    width = 0
+    code = 0
+    if b0 >= 0xF0 && b0 < 0xF8
+      width = 4
+      code = b0 & 0x07
+    elsif b0 >= 0xE0
+      width = 3
+      code = b0 & 0x0F
+    elsif b0 >= 0xC0
+      width = 2
+      code = b0 & 0x1F
+    else
+      return '\u{FFFD}'
+    end
+    return '\u{FFFD}' if index + width > n
+    k = 1
+    while k < width
+      b = text.byte_at(index + k).to_i
+      return '\u{FFFD}' if (b & 0xC0) != 0x80
+      code = (code << 6) | (b & 0x3F)
+      k += 1
+    end
+    return '\u{FFFD}' if code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)
+    code.chr
+  end
+
+  # The character that ends just before byte *index*.
+  def self.char_before(text : String, index : Int32) : Char
+    return '\n' if index <= 0
+    start = index - 1
+    steps = 0
+    while start > 0 && steps < 3 && (text.byte_at(start).to_i & 0xC0) == 0x80
+      start -= 1
+      steps += 1
+    end
+    char_at(text, start) || '\n'
+  end
+
+  # -- Entities -------------------------------------------------------------
+
+  # The text of one character reference, without its `&` and `;`: `amp`,
+  # `#35` or `#x22`. One the table does not know comes back as it was
+  # written.
+  def self.decode_entity(chars : String) : String
+    if chars.starts_with?('#')
+      if chars.bytesize > 1
+        if chars[1] == 'x' || chars[1] == 'X'
+          if chars.bytesize > 2
+            return decode_codepoint(chars[2, chars.bytesize - 2].to_i?(16))
+          end
+        else
+          return decode_codepoint(chars[1, chars.bytesize - 1].to_i?(10))
+        end
+      end
+    elsif resolved = EntityTable::MAP[chars]?
+      return resolved
+    end
+    "&" + chars + ";"
+  end
+
+  def self.decode_codepoint(codepoint : Int32?) : String
+    return "\u{FFFD}" unless codepoint
+    cp = codepoint
+    return "\u{FFFD}" if (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF || cp < 0
+    if decoded = DECODE_MAPPINGS[cp]?
+      cp = decoded
+    end
+    cp.chr.to_s
+  end
+
+  # Every character reference in *source* decoded.
+  def self.decode_entities(source : String) : String
+    return source unless source.includes?("&")
+    source.gsub(ENTITY_IN_TEXT) do |whole, _m|
+      inner = whole[1, whole.bytesize - 1]
+      inner = inner[0, inner.bytesize - 1] if inner.ends_with?(";")
+      decode_entity(inner)
+    end
+  end
+
+  # Entities decoded, then backslash escapes taken off: how a link's
+  # destination and title and a code fence's info string are read.
+  def self.decode_entities_string(text : String) : String
+    decoded = decode_entities(text)
+    return decoded unless decoded.includes?("\\")
+    decoded.gsub(BACKSLASH_ESCAPE) { |whole, _m| whole[1, whole.bytesize - 1] }
+  end
+
+  # -- HTML -----------------------------------------------------------------
+
+  def self.escape_html(text : String) : String
+    special = false
+    i = 0
+    n = text.bytesize
+    while i < n
+      c = text[i]
+      if c == '&' || c == '<' || c == '>' || c == '"'
+        special = true
+        break
+      end
+      i += 1
+    end
+    return text unless special
+    String.build(text.bytesize + 16) do |io|
+      text.each_char do |ch|
+        case ch
+        when '&' then io << "&amp;"
+        when '<' then io << "&lt;"
+        when '>' then io << "&gt;"
+        when '"' then io << "&quot;"
+        else          io << ch
+        end
+      end
+    end
+  end
+
+  # GFM's tag filter: the `<` of a disallowed tag becomes `&lt;`.
+  def self.escape_disallowed_html(text : String) : String
+    text.gsub(DISALLOWED_HTML) { |whole, _m| "&lt;" + whole[1, whole.bytesize - 1] }
+  end
+
+  # -- Links ----------------------------------------------------------------
+
+  # A link label as references are matched: without its brackets, trimmed,
+  # each run of whitespace one space, and Unicode case-folded.
+  def self.normalize_reference(label : String) : String
+    inner = label[1, label.bytesize - 2].strip
+    collapsed = String.build(inner.bytesize) do |io|
+      in_space = false
+      inner.each_char do |ch|
+        if ascii_whitespace?(ch)
+          io << ' ' unless in_space
+          in_space = true
+        else
+          io << ch
+          in_space = false
+        end
+      end
+    end
+    Unicode.foldcase(collapsed)
+  end
+
+  def self.hex_value(byte : Int32) : Int32
+    if byte >= 48 && byte <= 57
+      byte - 48
+    elsif byte >= 65 && byte <= 70
+      byte - 55
+    elsif byte >= 97 && byte <= 102
+      byte - 87
+    else
+      -1
+    end
+  end
+
+  # `%XX` escapes decoded; a `%` that starts no escape stays.
+  def self.percent_decode(text : String) : String
+    return text unless text.includes?("%")
+    bytes = [] of UInt8
+    i = 0
+    n = text.bytesize
+    while i < n
+      b = text.byte_at(i)
+      if b == 37_u8 && i + 2 < n
+        hi = hex_value(text.byte_at(i + 1).to_i)
+        lo = hex_value(text.byte_at(i + 2).to_i)
+        if hi >= 0 && lo >= 0
+          bytes << (hi * 16 + lo).to_u8
+          i += 3
+          next
+        end
+      end
+      bytes << b
+      i += 1
+    end
+    String.new(bytes)
+  end
+
+  def self.uri_keep?(byte : Int32) : Bool
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) ||
+      byte == 45 || byte == 46 || byte == 95 || byte == 126 ||
+      (byte < 128 && URI_RESERVED.index(byte.chr) != nil)
+  end
+
+  # A link destination as it goes into `href`: percent escapes decoded, a
+  # destination that is one named entity decoded, and every byte outside
+  # the unreserved and reserved sets percent-encoded.
+  def self.normalize_uri(uri : String) : String
+    decoded = percent_decode(uri)
+    if decoded.includes?("&") && decoded.includes?(";") && WHOLE_NAMED_ENTITY.match?(decoded)
+      decoded = decode_entities(decoded)
+    end
+    String.build(decoded.bytesize + 8) do |io|
+      i = 0
+      n = decoded.bytesize
+      while i < n
+        b = decoded.byte_at(i).to_i
+        if uri_keep?(b)
+          io << b.chr
+        else
+          io << '%' << HEX_DIGITS[b >> 4] << HEX_DIGITS[b & 15]
+        end
+        i += 1
+      end
+    end
+  end
+
+  # *destination* resolved against *base*, unless it is absolute already.
+  def self.resolve_uri(destination : String, base : String) : String
+    ref = URI.parse?(destination)
+    return destination unless ref
+    return destination if ref.absolute?
+    base_uri = URI.parse?(base)
+    return destination unless base_uri
+    base_uri.resolve(ref).to_s
+  end
+end
