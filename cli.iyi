@@ -1,0 +1,71 @@
+# iyimark on the command line: Markdown in, HTML out.
+#
+#     iyi build --release cli.iyi -o iyimark
+#     iyimark [OPTION]... [FILE]...
+#
+# Each FILE is rendered in turn to standard output. With no FILE, or when
+# FILE is `-`, standard input is read.
+module cli
+
+import iyimark::{Iyimark}
+import iyimark/config::{Options}
+
+USAGE = <<-TEXT
+  Usage: iyimark [OPTION]... [FILE]...
+  Render CommonMark Markdown as HTML. With no FILE, or when FILE is -, read
+  standard input.
+
+    --gfm        GitHub Flavored Markdown: tables, strikethrough, task lists, alerts
+    --autolink   GFM extended autolinks: www., bare URLs, e-mail addresses
+    --tagfilter  escape <script>, <iframe>, <style> and the other filtered tags
+    --emoji      replace :shortcode: with emoji
+    --smart      curly quotes, dashes and ellipses
+    --safe       drop raw HTML and javascript:, vbscript:, file: and data: links
+    --toc        put an anchor before each heading
+    --sourcepos  add data-source-pos attributes to block elements
+    -h, --help   show this help and exit
+    --version    show the version and exit
+  TEXT
+
+options = Options.new
+files = [] of String
+Program.args.each do |arg|
+  case arg
+  when "--gfm"       then options.gfm = true
+  when "--autolink"  then options.autolink = true
+  when "--tagfilter" then options.tagfilter = true
+  when "--emoji"     then options.emoji = true
+  when "--smart"     then options.smart = true
+  when "--safe"      then options.safe = true
+  when "--toc"       then options.toc = true
+  when "--sourcepos" then options.source_pos = true
+  when "-h", "--help"
+    puts USAGE
+    exit 0
+  when "--version"
+    puts "iyimark #{Iyimark::VERSION}"
+    exit 0
+  else
+    if arg.starts_with?("-") && arg != "-"
+      STDERR.puts "iyimark: unknown option #{arg}"
+      STDERR.puts "Try 'iyimark --help' for more information."
+      exit 2
+    end
+    files << arg
+  end
+end
+
+files << "-" if files.empty?
+
+status = 0
+files.each do |path|
+  if path == "-"
+    print Iyimark.to_html(read_input, options)
+  elsif File.exists?(path)
+    print Iyimark.to_html(File.read(path), options)
+  else
+    STDERR.puts "iyimark: #{path}: no such file"
+    status = 1
+  end
+end
+exit status
